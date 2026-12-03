@@ -1483,11 +1483,7 @@ export class GitHubAppAdapter {
                 repositoryId,
                 repository,
                 pullRequestNumber,
-                baseSha:
-                  event.baseSha ??
-                  targetRun.github?.baseSha ??
-                  targetRun.workspace?.baseSha ??
-                  headSha,
+                baseSha: snapshot.baseSha,
                 headSha,
                 branch:
                   event.branch ??
