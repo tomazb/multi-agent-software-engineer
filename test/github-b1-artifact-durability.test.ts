@@ -178,24 +178,39 @@ test("B1-08: probeRunPresence reports a damaged run as unsettled", async (t) => 
   }
 });
 
-test("B1-15: confirmRunDurability succeeds only after the run directory is synced", async (t) => {
+test("B1-15: confirmRunDurability syncs the run directory and every entry leading to it", async (t) => {
   const synced: string[] = [];
-  let failing = false;
+  let failingDirectory: string | undefined;
   const { cwd, store, run, runDirectory } = await runFixture(t, {
     syncDirectory: async (directoryPath) => {
-      if (failing) throw new Error("simulated run directory sync failure");
+      if (directoryPath === failingDirectory) throw new Error("simulated directory sync failure");
       synced.push(directoryPath);
     },
   });
+  // Creating a run syncs only its own directory, so a crash could still lose the entry for it.
+  const required = [runDirectory, store.root, path.dirname(store.root), cwd];
 
   synced.length = 0;
   await store.confirmRunDurability(run.id);
-  assert.deepEqual(synced, [runDirectory]);
+  assert.deepEqual([...synced].sort(), [...required].sort());
 
-  failing = true;
-  await assert.rejects(store.confirmRunDurability(run.id), /simulated run directory sync failure/);
+  for (const directoryPath of required) {
+    failingDirectory = directoryPath;
+    await assert.rejects(
+      store.confirmRunDurability(run.id),
+      /simulated directory sync failure/,
+      directoryPath,
+    );
+  }
+});
 
-  failing = false;
+test("B1-15: confirmRunDurability rejects a missing or replaced run directory", async (t) => {
+  const synced: string[] = [];
+  const { cwd, store, run, runDirectory } = await runFixture(t, {
+    syncDirectory: async (directoryPath) => {
+      synced.push(directoryPath);
+    },
+  });
   synced.length = 0;
   const moved = path.join(cwd, "moved-run");
   await rename(runDirectory, moved);

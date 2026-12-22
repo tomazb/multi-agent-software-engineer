@@ -116,7 +116,11 @@ export interface RunStore {
    * cannot be read and validated is `unsettled`, never proof that the run does not exist.
    */
   probeRunPresence(runId: string): Promise<RunPresence>;
-  /** Syncs the run directory again, because a visible record may predate a failed directory sync. */
+  /**
+   * Syncs the run directory and each directory above it up to the repository, so that the visible
+   * run survives a crash. A record can be visible after a failed sync, and creating a run does not
+   * sync the entry for its directory.
+   */
   confirmRunDurability(runId: string): Promise<void>;
 }
 
@@ -1153,6 +1157,13 @@ export class FileRunStore implements RunStore {
 
   async confirmRunDurability(runId: string): Promise<void> {
     await this.requireOrdinaryRunNamespace(runId);
-    await syncDurableDirectory(this.runDirectory(runId), this.durableOptions);
+    for (const directory of [
+      this.runDirectory(runId),
+      this.root,
+      path.dirname(this.root),
+      this.cwd,
+    ]) {
+      await syncDurableDirectory(directory, this.durableOptions);
+    }
   }
 }
