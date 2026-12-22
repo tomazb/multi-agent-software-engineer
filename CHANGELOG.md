@@ -145,6 +145,11 @@ The project follows semantic versioning once a public release process is establi
 - Reading a run record or GitHub association index while another process saves it no longer fails with
   `changed identity while reading` or `while opening`. The read restarts up to four times with all
   checks repeated. Previously `maswe status` could fail or omit a run that was being saved.
+- Artifact reads now verify the recorded SHA-256 digest over the stored bytes and then decode them as
+  strict UTF-8. Previously the digest was computed over already decoded text, so invalid bytes that
+  decode to the same replacement characters could pass. The check after an uncertain artifact write
+  compares bytes as well. `RunStore` implementations must now provide `probeRunPresence()` and
+  `confirmRunDurability()`.
 - The GitHub delivery inbox now re-syncs a settled delivery's state directory before a repeated
   completion reports success and before a queue scan or startup recovery removes its queue marker.
   A completion whose directory sync failed after the rename is no longer reported as done on the

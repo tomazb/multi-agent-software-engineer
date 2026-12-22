@@ -83,6 +83,14 @@ class DelegatingStore implements RunStore {
   readArtifact(run: RunRecord, name: string): Promise<string | undefined> {
     return this.inner.readArtifact(run, name);
   }
+
+  probeRunPresence(runId: string) {
+    return this.inner.probeRunPresence(runId);
+  }
+
+  confirmRunDurability(runId: string) {
+    return this.inner.confirmRunDurability(runId);
+  }
 }
 
 class CleanupPublicationFaultStore extends DelegatingStore {

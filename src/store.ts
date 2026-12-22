@@ -5,6 +5,7 @@ import {
   DurableAtomicWriteOutcomeUnknownError,
   MAX_AUTHORITATIVE_FILE_BYTES,
   readBoundedOrdinaryFile,
+  readBoundedOrdinaryFileBytes,
   removeDurableFile,
   requireOrdinaryDirectory,
   syncDurableDirectory,
@@ -58,7 +59,7 @@ function makeRunId(): string {
   return `${timestamp}-${randomUUID().slice(0, 8)}`;
 }
 
-function sha256(content: string): string {
+function sha256(content: string | Uint8Array): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
@@ -108,8 +109,18 @@ export interface RunStore {
     details?: Record<string, unknown>,
   ): Promise<RunRecord>;
   writeArtifact(run: RunRecord, name: string, content: string): Promise<ArtifactReference>;
+  /** Verifies the recorded digest over the stored bytes, then decodes them as strict UTF-8. */
   readArtifact(run: RunRecord, name: string): Promise<string | undefined>;
+  /**
+   * Reports `absent` only when the run directory is missing from an intact store. Anything that
+   * cannot be read and validated is `unsettled`, never proof that the run does not exist.
+   */
+  probeRunPresence(runId: string): Promise<RunPresence>;
+  /** Syncs the run directory again, because a visible record may predate a failed directory sync. */
+  confirmRunDurability(runId: string): Promise<void>;
 }
+
+export type RunPresence = "absent" | "present" | "unsettled";
 
 export interface CreateRunOptions {
   workspaceBootstrap?: WorkspaceBootstrapIntent;
@@ -452,9 +463,13 @@ export class FileRunStore implements RunStore {
     return path.join(this.runDirectory(runId), ".admin.lock");
   }
 
-  private async requireOrdinaryRunNamespace(runId: string): Promise<void> {
+  private async requireOrdinaryStoreNamespace(): Promise<void> {
     await requireOrdinaryDirectory(path.dirname(this.root), "MASWE state namespace");
     await requireOrdinaryDirectory(this.root, "run store namespace");
+  }
+
+  private async requireOrdinaryRunNamespace(runId: string): Promise<void> {
+    await this.requireOrdinaryStoreNamespace();
     await requireOrdinaryDirectory(this.runDirectory(runId), "run record namespace");
   }
 
@@ -544,10 +559,10 @@ export class FileRunStore implements RunStore {
     expectedDigest: string,
     publicationError: DurableAtomicWriteOutcomeUnknownError,
   ): Promise<void> {
-    let recovered: string;
+    let recovered: Buffer;
     try {
       await this.requireOrdinaryArtifactNamespace(runId);
-      recovered = await readBoundedOrdinaryFile(
+      recovered = await readBoundedOrdinaryFileBytes(
         absolutePath,
         "run artifact",
         MAX_AUTHORITATIVE_FILE_BYTES,
@@ -562,7 +577,10 @@ export class FileRunStore implements RunStore {
     }
 
     const recoveredDigest = sha256(recovered);
-    if (recovered !== expectedContent || recoveredDigest !== expectedDigest) {
+    if (
+      !recovered.equals(Buffer.from(expectedContent, "utf8")) ||
+      recoveredDigest !== expectedDigest
+    ) {
       throw new AggregateError(
         [
           publicationError,
@@ -1095,18 +1113,46 @@ export class FileRunStore implements RunStore {
     if (!reference) return undefined;
     const { fileName } = validateArtifactReferencePath(run.id, reference.path);
     const artifactDirectory = await this.requireOrdinaryArtifactNamespace(run.id);
-    const content = await readBoundedOrdinaryFile(
+    const bytes = await readBoundedOrdinaryFileBytes(
       path.join(artifactDirectory, fileName),
       "run artifact",
       MAX_AUTHORITATIVE_FILE_BYTES,
     );
     await this.requireOrdinaryArtifactNamespace(run.id);
-    const digest = sha256(content);
+    const digest = sha256(bytes);
     if (digest !== reference.sha256) {
       throw new Error(
         `Artifact ${reference.name} digest mismatch: expected ${reference.sha256}, got ${digest}`,
       );
     }
-    return content;
+    try {
+      // ignoreBOM keeps a leading BOM in the text, as the previous lossy decoding did.
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch (error) {
+      throw new Error(`Artifact ${reference.name} is not valid UTF-8`, { cause: error });
+    }
+  }
+
+  async probeRunPresence(runId: string): Promise<RunPresence> {
+    const runDirectory = this.runDirectory(runId);
+    try {
+      try {
+        await lstat(runDirectory);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        // A missing or replaced store parent also yields ENOENT, so prove the store is intact.
+        await this.requireOrdinaryStoreNamespace();
+        return "absent";
+      }
+      await this.readRunFile(runId);
+      return "present";
+    } catch {
+      return "unsettled";
+    }
+  }
+
+  async confirmRunDurability(runId: string): Promise<void> {
+    await this.requireOrdinaryRunNamespace(runId);
+    await syncDurableDirectory(this.runDirectory(runId), this.durableOptions);
   }
 }

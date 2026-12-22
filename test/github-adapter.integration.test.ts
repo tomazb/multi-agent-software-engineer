@@ -1684,6 +1684,8 @@ test("integration: a rejected run save that reached disk is reconciled before bi
       applyEvent: base.applyEvent.bind(base),
       writeArtifact: base.writeArtifact.bind(base),
       readArtifact: base.readArtifact.bind(base),
+      probeRunPresence: base.probeRunPresence.bind(base),
+      confirmRunDurability: base.confirmRunDurability.bind(base),
       async save(run) {
         await base.save(run);
         if (rejectAfterSave) {
@@ -1736,6 +1738,8 @@ test("integration: an outcome-unknown run save is never rolled back", async () =
       applyEvent: base.applyEvent.bind(base),
       writeArtifact: base.writeArtifact.bind(base),
       readArtifact: base.readArtifact.bind(base),
+      probeRunPresence: base.probeRunPresence.bind(base),
+      confirmRunDurability: base.confirmRunDurability.bind(base),
       async save(run) {
         await base.save(run);
         if (raiseOutcomeUnknown) {

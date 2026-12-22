@@ -166,6 +166,8 @@ for (const eventKind of ["installation", "repository-removal"] as const) {
       applyEvent: store.applyEvent.bind(store),
       writeArtifact: store.writeArtifact.bind(store),
       readArtifact: store.readArtifact.bind(store),
+      probeRunPresence: store.probeRunPresence.bind(store),
+      confirmRunDurability: store.confirmRunDurability.bind(store),
       save: async (run) => {
         if (run.id === runs[0]!.id && run.github?.suspended) {
           throw new Error("persistent first run-save failure");
@@ -269,6 +271,8 @@ test("authorization suspension only treats ENOENT as a missing run", async (t) =
     applyEvent: store.applyEvent.bind(store),
     writeArtifact: store.writeArtifact.bind(store),
     readArtifact: store.readArtifact.bind(store),
+    probeRunPresence: store.probeRunPresence.bind(store),
+    confirmRunDurability: store.confirmRunDurability.bind(store),
   };
   const adapter = new GitHubAppAdapter({
     cwd,
@@ -599,6 +603,8 @@ test("a failing legacy record does not skip the later stable record", async (t) 
     applyEvent: store.applyEvent.bind(store),
     writeArtifact: store.writeArtifact.bind(store),
     readArtifact: store.readArtifact.bind(store),
+    probeRunPresence: store.probeRunPresence.bind(store),
+    confirmRunDurability: store.confirmRunDurability.bind(store),
     save: async (run) => {
       if (run.id === legacyRun.id && run.github?.suspended) {
         throw new Error("persistent legacy run-save failure");

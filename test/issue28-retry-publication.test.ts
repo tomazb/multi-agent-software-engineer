@@ -165,6 +165,14 @@ class RetryInjectionStore implements RunStore {
   readArtifact(run: RunRecord, name: string): Promise<string | undefined> {
     return this.delegate.readArtifact(run, name);
   }
+
+  probeRunPresence(runId: string) {
+    return this.delegate.probeRunPresence(runId);
+  }
+
+  confirmRunDurability(runId: string) {
+    return this.delegate.confirmRunDurability(runId);
+  }
 }
 
 class AssociateHeadDuringRetryStore extends FileRunStore {

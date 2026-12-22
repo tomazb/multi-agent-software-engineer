@@ -72,6 +72,8 @@ async function harness(
     applyEvent: base.applyEvent.bind(base),
     writeArtifact: base.writeArtifact.bind(base),
     readArtifact: base.readArtifact.bind(base),
+    probeRunPresence: base.probeRunPresence.bind(base),
+    confirmRunDurability: base.confirmRunDurability.bind(base),
     save: (record) => wrapSave(base, record),
   };
   return { store, base, run };
@@ -322,6 +324,8 @@ test("saveGitHubAssociationMutation compensation refuses a same-version record i
     applyEvent: base.applyEvent.bind(base),
     writeArtifact: base.writeArtifact.bind(base),
     readArtifact: base.readArtifact.bind(base),
+    probeRunPresence: base.probeRunPresence.bind(base),
+    confirmRunDurability: base.confirmRunDurability.bind(base),
     async load(runId) {
       const record = await base.load(runId);
       if (tamper) record.title = "changed by another writer at the same version";
