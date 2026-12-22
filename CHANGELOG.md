@@ -137,6 +137,11 @@ The project follows semantic versioning once a public release process is establi
   migrated and stay name-keyed permanently; they are inert and carry no authority. After
   stable-identity state is written, downgrade to a pre-#34 binary is unsupported and old binaries
   are expected to fail closed on exact validation.
+- Associated `pull_request` events now persist `run.github.baseSha` and the association index
+  `baseSha` from the authenticated live pull request read instead of the webhook payload, so a
+  delayed or stale delivery can no longer overwrite a refreshed PR target base.
+  `workspace.baseSha` stays the independent source HEAD captured at bootstrap, and
+  `maswe github-publish-checks` still preserves the stored value.
 - Cursor CLI doctor classification now separates executable-unavailable, version-check failures,
   catalogue failures, role-resolution failures, skipped-prerequisite failures, probe invocation
   failures, probe transport timeouts, cleanup failures, and doctor unexpected errors.
