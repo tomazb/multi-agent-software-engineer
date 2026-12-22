@@ -160,7 +160,7 @@ There is no name-scoped token path anywhere in the credential chain.
 | `checks` | Metadata: read; Pull requests: read; Checks: write | List, create, update, and alias MASWE check runs |
 
 Webhook subscriptions do not broaden the installation token. Phase A does not request Contents,
-Actions, Commit statuses, Issues, or pull-request write permission. The proposed B1 approval
+Actions, Commit statuses, Issues, or pull-request write permission. The owner-approved B1 approval
 pilot adds Issues: read only, for the `issue_comment` subscription (see [Approval model](#approval-model)).
 
 Phase B may add Contents, pull-request, and Issues writes only with a separate feature gate and
@@ -175,7 +175,7 @@ Subscribe to:
 - `pull_request_review`: submitted, edited, dismissed.
 - `pull_request_review_comment`: created, edited, deleted.
 - `pull_request_review_thread`: resolved, unresolved where available.
-- `issue_comment`: created. The proposed B1 pilot admits approval commands only from PR
+- `issue_comment`: created. The owner-approved B1 pilot admits approval commands only from PR
   conversation comments; issue comments carry no B1 command authority.
 - `push`: invalidate evidence on branch updates not represented by PR synchronize handling.
 - `check_run` and `check_suite`: consume external CI results.
@@ -326,10 +326,12 @@ continues through every association before aggregating failures.
 ## Approval model
 
 The local `maswe approve <run-id> <gate>` command is implemented. Remote approvals remain
-proposed under [Issue #3 B1](https://github.com/tomazb/multi-agent-software-engineer/issues/3).
+unimplemented under [Issue #3 B1](https://github.com/tomazb/multi-agent-software-engineer/issues/3).
 
 The [B1 approval-comment specification](superpowers/specs/2026-11-03-issue-3-b1-github-approvals-design.md)
-is **proposed for owner review**, with no runtime implementation in its documentation PR.
+is **owner-approved (2026-12-03)**, with implementation sequenced in
+[the B1 implementation plan](superpowers/plans/2026-12-03-issue-3-b1-github-approvals.md); no B1
+runtime capability is implemented yet.
 It selects an explicit PR conversation command carrying the run/version, gate, and immutable artifact
 digest; fresh actor permission and association checks; and a stable comment-operation receipt
 paired with the authoritative approval event. A remote approval would commit the gate transition
@@ -346,7 +348,7 @@ retention and monitoring contract below. The pilot also requires Issues: read fo
 `issue_comment` subscription; the existing narrowed REST read-token purpose remains unchanged.
 Labels, dashboard approvals, automatic continuation, and issue-to-run intake remain deferred. The
 specification records the exact grammar, permission contract, pilot setup, failure handling, and
-proposed tests.
+acceptance tests.
 
 ## Branch and worktree policy
 
@@ -472,7 +474,7 @@ evidence, and immutable journal claims/releases are retained for the lifetime of
 installation. There is no supported automatic pruning: webhook signatures have no replay-expiry
 field, and silently deleting a tombstone could re-enable a replayed side effect. Monitor free
 bytes, inode consumption, queue depth, oldest queued receive time, retry diagnostics, and journal
-growth; provision capacity or stop ingress before the filesystem becomes full. When proposed B1
+growth; provision capacity or stop ingress before the filesystem becomes full. When B1
 approval comments are enabled, this same non-evicting retention and operator-monitoring boundary
 extends to 64 KiB comment-operation receipts and `approval-operation` journals; subscribing to
 `issue_comment` grows permanent `.maswe/github` state for every signed `issue_comment` delivery
@@ -500,7 +502,7 @@ active-state deletion is unsupported.
 ## Rollout plan
 
 1. Read-only GitHub App that posts check summaries but cannot push (Phase A, implemented).
-2. Enable authenticated digest-bound PR approval comments on allowlisted repositories (Phase B1, proposed).
+2. Enable authenticated digest-bound PR approval comments on allowlisted repositories (Phase B1, design approved; implementation planned).
 3. Enable deterministic branch creation/push and PR creation for allowlisted repositories (Phase B2).
 4. Enable PR review-comment classification with human-approved resolution, followed by Actions terminal-state/artifact ingestion (Phases B3–B4).
 5. Enable automatic in-scope resolution for low-risk categories and thread resolution only after observed reliability targets are met.

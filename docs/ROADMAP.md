@@ -72,10 +72,8 @@ Required order within #3:
 
 Cross-cutting requirements include exact repository/PR/head/artifact identity, stable idempotency keys, installation-scoped credentials, stale-head revalidation through the hardened core, and bounded crash/retry recovery.
 
-**Next design review:** [B1 authenticated GitHub approval comments](superpowers/specs/2026-11-03-issue-3-b1-github-approvals-design.md).
-This is a proposed specification, not an implemented capability. It keeps B1 scoped to
-explicit artifact-bound approval for an existing PR/run association; implementation planning
-follows owner approval. B2/B3/B4 and the multi-harness entry gates retain their existing order.
+**Approved B1 design & implementation plan:** [B1 authenticated GitHub approval comments](superpowers/specs/2026-11-03-issue-3-b1-github-approvals-design.md) (owner-approved 2026-12-03) and [B1 implementation plan](superpowers/plans/2026-12-03-issue-3-b1-github-approvals.md).
+B1 is not yet implemented. It remains scoped to explicit artifact-bound approval for an existing PR/run association; B2/B3/B4 and the multi-harness entry gates retain their existing order.
 
 ## Multi-harness execution programme
 
