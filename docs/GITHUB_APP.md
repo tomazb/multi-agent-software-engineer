@@ -420,6 +420,12 @@ bounded pagination across every advertised page; patch a recovered check with th
   immutable journal. Dispatch failure emits a sanitized local diagnostic and requeues with bounded
   exponential backoff. Startup runs before listen and converts interrupted processing records to
   queued work; a late lease cannot complete its successor.
+- A visible completed record is not by itself proof of crash durability, because its state file is
+  renamed into place before the containing directory is synced. Repeated completion, queue scans, and
+  startup recovery therefore sync that state directory again, under the delivery's journal, before
+  reporting success or removing the queue marker. If the sync fails, the marker stays and the
+  operation fails; at startup this keeps the listener from becoming ready. The same happens when that
+  delivery's journal cannot be acquired because its recorded owner still appears live.
 - Version-1 completed deliveries migrate to terminal legacy tombstones. Version-1 processing
   records did not retain a normalized payload, so they migrate to `awaiting-redelivery` and cannot
   be invented or dispatched until the exact delivery is redelivered.

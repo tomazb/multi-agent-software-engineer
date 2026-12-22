@@ -15,6 +15,7 @@ import {
   type ClaimedInboxDelivery,
   type InboxClaimPage,
   type InboxDeliveryRecord,
+  type InboxDeliveryStatus,
   type InboxEnqueueResult,
 } from "./delivery-inbox-record.ts";
 export type {
@@ -39,6 +40,14 @@ function deliveryHash(deliveryId: string): string {
   return createHash("sha256").update(deliveryId).digest("hex");
 }
 
+/** Settled deliveries have no work left for the queue, so any marker they still have is stale. */
+function isSettledStatus(status: InboxDeliveryStatus): boolean {
+  return (
+    status === "completed" ||
+    status === "awaiting-redelivery" ||
+    status === "legacy-completed"
+  );
+}
 
 async function syncDirectory(directoryPath: string): Promise<void> {
   const handle = await open(directoryPath, "r");
@@ -195,65 +204,88 @@ export class GitHubDeliveryInbox {
     await createDirectory(this.queueRoot);
     await createDirectory(this.legacyRoot);
     await this.syncDirectoryPath(this.inboxRoot);
-    await withGitHubJournal(this.githubRoot, "delivery", "inbox-startup", async () => {
-      await this.migrateLegacyDeliveries();
-      const stateHashes = new Set<string>();
-      let prefixes: string[] = [];
-      try {
-        prefixes = await readdir(this.stateRoot);
-      } catch (error) {
-        if (errno(error) !== "ENOENT") throw error;
+    const staleMarkerDeliveryIds = await withGitHubJournal(
+      this.githubRoot,
+      "delivery",
+      "inbox-startup",
+      () => this.recoverDeliveryStates(),
+    );
+    // Fenced per delivery only after the scan fence is released: "inbox-startup" is itself a valid
+    // delivery ID, so nesting the two would wait on the same journal key.
+    for (const deliveryId of staleMarkerDeliveryIds) {
+      await withGitHubJournal(this.githubRoot, "delivery", deliveryId, async () => {
+        const current = await this.readState(deliveryId);
+        if (current && isSettledStatus(current.status)) {
+          await this.removeSettledQueueMarker(deliveryId);
+        }
+      });
+    }
+  }
+
+  /** Requeues interrupted work and returns the settled deliveries that still have a queue marker. */
+  private async recoverDeliveryStates(): Promise<string[]> {
+    await this.migrateLegacyDeliveries();
+    const stateHashes = new Set<string>();
+    const settledDeliveryIds = new Map<string, string>();
+    let prefixes: string[] = [];
+    try {
+      prefixes = await readdir(this.stateRoot);
+    } catch (error) {
+      if (errno(error) !== "ENOENT") throw error;
+    }
+    for (const prefix of prefixes.sort()) {
+      if (!/^[0-9a-f]{2}$/.test(prefix)) {
+        throw new Error("Invalid GitHub durable inbox state entry");
       }
-      for (const prefix of prefixes.sort()) {
-        if (!/^[0-9a-f]{2}$/.test(prefix)) {
+      const prefixPath = path.join(this.stateRoot, prefix);
+      await createDirectory(prefixPath);
+      for (const hash of (await readdir(prefixPath)).sort()) {
+        if (!HASH_PATTERN.test(hash) || !hash.startsWith(prefix)) {
           throw new Error("Invalid GitHub durable inbox state entry");
         }
-        const prefixPath = path.join(this.stateRoot, prefix);
-        await createDirectory(prefixPath);
-        for (const hash of (await readdir(prefixPath)).sort()) {
-          if (!HASH_PATTERN.test(hash) || !hash.startsWith(prefix)) {
-            throw new Error("Invalid GitHub durable inbox state entry");
-          }
-          const paths = this.pathsForHash(hash);
-          await createDirectory(paths.stateDirectory);
-          let record: InboxDeliveryRecord;
-          try {
-            record = parseRecord(
-              (await readOrdinaryFile(
-                paths.statePath,
-                this.noFollowFlag,
-                this.afterStateStat,
-              )).toString("utf8"),
-            );
-          } catch (error) {
-            if (errno(error) === "ENOENT") continue;
-            throw error;
-          }
-          if (deliveryHash(record.deliveryId) !== hash) {
-            throw new Error("GitHub durable inbox hash does not match delivery id");
-          }
-          stateHashes.add(hash);
-          if (record.status === "processing") {
-            const recovered: InboxDeliveryRecord = {
-              ...record,
-              status: "queued",
-              nextAttemptAt: new Date().toISOString(),
-            };
-            delete recovered.leaseId;
-            delete recovered.leaseExpiresAt;
-            await this.writeState(recovered);
-            await this.ensureQueueMarker(hash);
-          } else if (record.status === "queued") {
-            await this.ensureQueueMarker(hash);
-          } else {
-            await this.removeQueueMarker(hash);
-          }
+        const paths = this.pathsForHash(hash);
+        await createDirectory(paths.stateDirectory);
+        let record: InboxDeliveryRecord;
+        try {
+          record = parseRecord(
+            (await readOrdinaryFile(
+              paths.statePath,
+              this.noFollowFlag,
+              this.afterStateStat,
+            )).toString("utf8"),
+          );
+        } catch (error) {
+          if (errno(error) === "ENOENT") continue;
+          throw error;
+        }
+        if (deliveryHash(record.deliveryId) !== hash) {
+          throw new Error("GitHub durable inbox hash does not match delivery id");
+        }
+        stateHashes.add(hash);
+        if (record.status === "processing") {
+          const recovered: InboxDeliveryRecord = {
+            ...record,
+            status: "queued",
+            nextAttemptAt: new Date().toISOString(),
+          };
+          delete recovered.leaseId;
+          delete recovered.leaseExpiresAt;
+          await this.writeState(recovered);
+          await this.ensureQueueMarker(hash);
+        } else if (record.status === "queued") {
+          await this.ensureQueueMarker(hash);
+        } else {
+          settledDeliveryIds.set(hash, record.deliveryId);
         }
       }
-      for (const hash of await this.queuedHashes()) {
-        if (!stateHashes.has(hash)) await this.removeQueueMarker(hash);
-      }
-    });
+    }
+    const staleMarkerDeliveryIds: string[] = [];
+    for (const hash of await this.queuedHashes()) {
+      const settledDeliveryId = settledDeliveryIds.get(hash);
+      if (settledDeliveryId !== undefined) staleMarkerDeliveryIds.push(settledDeliveryId);
+      else if (!stateHashes.has(hash)) await this.removeQueueMarker(hash);
+    }
+    return staleMarkerDeliveryIds;
   }
 
   private async migrateLegacyDeliveries(): Promise<void> {
@@ -456,6 +488,16 @@ export class GitHubDeliveryInbox {
     } catch (error) {
       if (errno(error) !== "ENOENT") throw error;
     }
+  }
+
+  /**
+   * Call under the delivery's fence after reading a settled record. `writeState` renames before it
+   * syncs the directory, so a visible record may not survive a crash until this sync succeeds; the
+   * marker must outlive that window.
+   */
+  private async removeSettledQueueMarker(deliveryId: string): Promise<void> {
+    await this.syncDirectoryPath(this.paths(deliveryId).stateDirectory);
+    await this.removeQueueMarker(deliveryHash(deliveryId));
   }
 
   async enqueue(input: {
@@ -708,13 +750,12 @@ export class GitHubDeliveryInbox {
         observed.deliveryId,
         async () => {
           const current = await this.readState(observed.deliveryId);
-          if (
-            !current ||
-            current.status === "completed" ||
-            current.status === "awaiting-redelivery" ||
-            current.status === "legacy-completed"
-          ) {
+          if (!current) {
             await this.removeQueueMarker(hash);
+            return undefined;
+          }
+          if (isSettledStatus(current.status)) {
+            await this.removeSettledQueueMarker(current.deliveryId);
             return undefined;
           }
           if (
@@ -782,7 +823,10 @@ export class GitHubDeliveryInbox {
   async complete(deliveryId: string, leaseId: string, nowMs = Date.now()): Promise<boolean> {
     return withGitHubJournal(this.githubRoot, "delivery", deliveryId, async () => {
       const current = await this.readState(deliveryId);
-      if (current?.status === "completed") return true;
+      if (current?.status === "completed") {
+        await this.removeSettledQueueMarker(deliveryId);
+        return true;
+      }
       if (current?.status !== "processing" || current.leaseId !== leaseId) return false;
       const completed: InboxDeliveryRecord = {
         format: STATE_FORMAT,
