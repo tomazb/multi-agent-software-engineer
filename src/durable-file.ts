@@ -11,6 +11,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 export const MAX_AUTHORITATIVE_FILE_BYTES = 1024 * 1024;
+const MAX_READ_ATTEMPTS = 5;
 
 export interface BoundedReadOptions {
   /** Dependency seam used to prove fail-closed behavior on platforms without O_NOFOLLOW. */
@@ -159,12 +160,36 @@ export async function removeDurableFile(
   await syncDurableDirectory(directory, options);
 }
 
-/** Read one regular file without following its final path and without unbounded allocation. */
+/** The path named a different file by the end of a read, as when `writeDurableAtomic` replaces it. */
+class FileReplacedDuringReadError extends Error {}
+
+/**
+ * Read one regular file without following its final path and without unbounded allocation. Readers
+ * need not hold the writer's lock, so a concurrent atomic replacement restarts the read, with every
+ * check repeated, a bounded number of times.
+ */
 export async function readBoundedOrdinaryFile(
   filePath: string,
   label: string,
   maxBytes = MAX_AUTHORITATIVE_FILE_BYTES,
   options: BoundedReadOptions = {},
+): Promise<string> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await readBoundedOrdinaryFileOnce(filePath, label, maxBytes, options);
+    } catch (error) {
+      if (!(error instanceof FileReplacedDuringReadError) || attempt >= MAX_READ_ATTEMPTS) {
+        throw error;
+      }
+    }
+  }
+}
+
+async function readBoundedOrdinaryFileOnce(
+  filePath: string,
+  label: string,
+  maxBytes: number,
+  options: BoundedReadOptions,
 ): Promise<string> {
   const before = await lstat(filePath);
   if (before.isSymbolicLink() || !before.isFile()) {
@@ -193,7 +218,7 @@ export async function readBoundedOrdinaryFile(
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || !sameIdentity(before, stat)) {
-      throw new Error(`${label} changed identity while opening`);
+      throw new FileReplacedDuringReadError(`${label} changed identity while opening`);
     }
     if (stat.size > maxBytes) {
       throw new Error(`${label} exceeds the bounded ${maxBytes}-byte limit`);
@@ -212,7 +237,7 @@ export async function readBoundedOrdinaryFile(
     result = bytes.subarray(0, total).toString("utf8");
     const after = await lstat(filePath);
     if (after.isSymbolicLink() || !after.isFile() || !sameIdentity(stat, after)) {
-      throw new Error(`${label} changed identity while reading`);
+      throw new FileReplacedDuringReadError(`${label} changed identity while reading`);
     }
   } catch (error) {
     primary = error;

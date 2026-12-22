@@ -286,7 +286,9 @@ never enter runtime fallback or all-attempt aggregation.
 for audit and recovery in a single-host local deployment. Mutating operations use the permanent
 per-run `.lock-journal-v3/` ticket journal described below. `writeArtifact` still rejects stale
 caller versions and only mutates authoritative on-disk state, so the lock change does not weaken
-optimistic versions or atomic run/artifact publication.
+optimistic versions or atomic run/artifact publication. Loading a run does not take that lock: a read that
+overlaps an atomic replacement restarts, with every file check repeated, and fails after five
+attempts.
 
 Target retargeting and final stage publication use a second durable per-run journal beneath
 `.mutation-journal-v1/`. Target claims serialize every revalidation route and GitHub association

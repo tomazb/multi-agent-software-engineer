@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { constants, renameSync, writeFileSync } from "node:fs";
 import {
   appendFile,
   mkdir,
@@ -145,6 +146,85 @@ test("bounded ordinary reads fail closed without no-follow support and detect po
       afterStat: async () => appendFile(filePath, "overflow", "utf8"),
     }),
     /bounded|exceed/i,
+  );
+});
+
+test("bounded ordinary reads return the new content when a save replaces the file mid-read", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "maswe-authoritative-read-replaced-"));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const filePath = path.join(root, "state.json");
+  const replace = (content: string): void => {
+    writeFileSync(`${filePath}.tmp`, content);
+    renameSync(`${filePath}.tmp`, filePath);
+  };
+
+  await writeFile(filePath, "old", "utf8");
+  let reads = 0;
+  const afterStat = async (): Promise<void> => {
+    reads += 1;
+    if (reads === 1) replace("new");
+  };
+  assert.equal(await readBoundedOrdinaryFile(filePath, "test state", 100, { afterStat }), "new");
+  assert.equal(reads, 2);
+
+  // The flag is read after the first lstat and before the open, so this replaces the file between.
+  let replaced = false;
+  const replaceBeforeOpen = {
+    get noFollowFlag(): number {
+      if (!replaced) {
+        replaced = true;
+        replace("newer");
+      }
+      return constants.O_NOFOLLOW;
+    },
+  };
+  assert.equal(
+    await readBoundedOrdinaryFile(filePath, "test state", 100, replaceBeforeOpen),
+    "newer",
+  );
+});
+
+test("bounded ordinary reads still fail on endless replacement, other errors, or an unsafe path", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "maswe-authoritative-read-unstable-"));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const filePath = path.join(root, "state.json");
+  await writeFile(filePath, "0", "utf8");
+
+  let reads = 0;
+  await assert.rejects(
+    readBoundedOrdinaryFile(filePath, "test state", 100, {
+      afterStat: async () => {
+        reads += 1;
+        writeFileSync(`${filePath}.tmp`, String(reads));
+        renameSync(`${filePath}.tmp`, filePath);
+      },
+    }),
+    /test state changed identity while reading/,
+  );
+  assert.equal(reads, 5);
+
+  reads = 0;
+  await assert.rejects(
+    readBoundedOrdinaryFile(filePath, "test state", 100, {
+      afterStat: async () => {
+        reads += 1;
+        throw new Error("unrelated read failure");
+      },
+    }),
+    /unrelated read failure/,
+  );
+  assert.equal(reads, 1);
+
+  const outside = path.join(root, "outside.json");
+  await writeFile(outside, "outside", "utf8");
+  await assert.rejects(
+    readBoundedOrdinaryFile(filePath, "test state", 100, {
+      afterStat: async () => {
+        await rm(filePath);
+        await symlink(outside, filePath);
+      },
+    }),
+    /test state must be an ordinary local file/,
   );
 });
 
