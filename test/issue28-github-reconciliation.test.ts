@@ -107,9 +107,13 @@ function canonicalListingResponse() {
   };
 }
 
-function prPayload(headSha: string, baseSha = HEAD_A) {
+function prPayload(
+  headSha: string,
+  baseSha = HEAD_A,
+  action: "synchronize" | "ready_for_review" | "opened" = "synchronize",
+) {
   return {
-    action: "synchronize",
+    action,
     installation: { id: 44 },
     repository: { id: 1308655205, full_name: "owner/repo" },
     pull_request: {
@@ -195,6 +199,7 @@ interface AdapterHarness {
   index: GitHubAssociationIndex;
   posts: Array<Record<string, unknown>>;
   setLiveHead(headSha: string): void;
+  setLiveBase(baseSha: string): void;
 }
 
 type AssociationRaceState =
@@ -512,6 +517,7 @@ async function adapterHarness(
   }
 
   let liveHead = HEAD_A;
+  let liveBase = HEAD_A;
   let nextCheckId = 1;
   const posts: Array<Record<string, unknown>> = [];
   const http: GitHubHttpClient = {
@@ -527,7 +533,7 @@ async function adapterHarness(
             state: "open",
             head: { sha: liveHead, ref: "maswe/issue-28" },
             base: {
-              sha: HEAD_A,
+              sha: liveBase,
               ref: "main",
               repo: { id: REPO_ID, full_name: "owner/repo" },
             },
@@ -574,6 +580,9 @@ async function adapterHarness(
     posts,
     setLiveHead(headSha) {
       liveHead = headSha;
+    },
+    setLiveBase(baseSha) {
+      liveBase = baseSha;
     },
   };
 }
@@ -2065,3 +2074,58 @@ for (const nesting of ["AggregateError.errors", "Error.cause"] as const) {
     assert.equal(rollbackCalls, 0);
   });
 }
+
+test("handlePullRequestEvent persists live snapshot.baseSha on ready_for_review even when webhook event.baseSha is stale", async (t) => {
+  const harness = await adapterHarness(t);
+  const before = await harness.store.load(harness.runId);
+  assert.equal(before.github?.baseSha, HEAD_A);
+  assert.equal(before.github?.headSha, HEAD_A);
+  assert.equal(before.workspace?.baseSha, HEAD_A);
+
+  harness.setLiveBase(HEAD_C);
+  const rawBody = JSON.stringify(prPayload(HEAD_A, HEAD_A, "ready_for_review"));
+  const result = await harness.adapter.handleWebhook({
+    deliveryId: "del-ready-for-review-snapshot-base",
+    eventName: "pull_request",
+    signatureHeader: sign(rawBody),
+    rawBody,
+  });
+
+  assert.equal(result.status, 200);
+  const after = await harness.store.load(harness.runId);
+  assert.equal(after.github?.baseSha, HEAD_C);
+  assert.equal((await harness.index.findStable(REPO_ID, 28))?.baseSha, HEAD_C);
+  assert.equal(after.version > before.version, true);
+  assert.equal(after.workspace?.baseSha, HEAD_A);
+});
+
+test("delayed same-head pull_request event with stale baseSha preserves refreshed snapshot.baseSha and publishChecksForRun preserves stored baseSha", async (t) => {
+  const harness = await adapterHarness(t);
+
+  harness.setLiveBase(HEAD_C);
+  const refreshBody = JSON.stringify(prPayload(HEAD_A, HEAD_A, "ready_for_review"));
+  const refreshed = await harness.adapter.handleWebhook({
+    deliveryId: "del-base-refresh-before-delayed-event",
+    eventName: "pull_request",
+    signatureHeader: sign(refreshBody),
+    rawBody: refreshBody,
+  });
+  assert.equal(refreshed.status, 200);
+  assert.equal((await harness.store.load(harness.runId)).github?.baseSha, HEAD_C);
+
+  const delayedBody = JSON.stringify(prPayload(HEAD_A, HEAD_A, "synchronize"));
+  const delayed = await harness.adapter.handleWebhook({
+    deliveryId: "del-delayed-stale-base",
+    eventName: "pull_request",
+    signatureHeader: sign(delayedBody),
+    rawBody: delayedBody,
+  });
+  assert.equal(delayed.status, 200);
+  assert.equal((await harness.store.load(harness.runId)).github?.baseSha, HEAD_C);
+  assert.equal((await harness.index.findStable(REPO_ID, 28))?.baseSha, HEAD_C);
+
+  harness.setLiveBase(HEAD_B);
+  const published = await harness.adapter.publishChecksForRun(harness.runId);
+  assert.equal(published.github?.baseSha, HEAD_C);
+  assert.equal((await harness.index.findStable(REPO_ID, 28))?.baseSha, HEAD_C);
+});
