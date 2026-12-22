@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHmac } from "node:crypto";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash, createHmac } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -1279,6 +1279,21 @@ async function deliver(harness: AdapterHarness, headSha: string, deliveryId: str
   });
 }
 
+/** Sets when a queued delivery is due, so claim order does not depend on how fast the test runs. */
+async function setNextAttemptAt(
+  harness: AdapterHarness,
+  deliveryId: string,
+  nextAttemptAt: string,
+): Promise<void> {
+  const hash = createHash("sha256").update(deliveryId).digest("hex");
+  const statePath = path.join(
+    harness.cwd, ".maswe", "github", "inbox", "state", hash.slice(0, 2), hash, "state.json",
+  );
+  const record = JSON.parse(await readFile(statePath, "utf8")) as Record<string, unknown>;
+  assert.equal(record.status, "queued");
+  await writeFile(statePath, `${JSON.stringify({ ...record, nextAttemptAt })}\n`);
+}
+
 async function advancePostReviewWithoutRevalidation(
   harness: AdapterHarness,
   state: "CI_RUNNING" | "VERIFYING" | "RESOLVING" | "MERGE_READY",
@@ -1597,44 +1612,69 @@ test("github B then C at zero cycles retargets generation two without publishing
 });
 
 test("github A to B crash then B to A starts one same-target evidence recovery", async (t) => {
-  let associationCommits = 0;
-  const harness = await adapterHarness(t, {
-    afterAssociationCommitBeforeRouting: async () => {
-      associationCommits += 1;
-      if (associationCommits === 1) {
-        throw new Error("stop after A to B association commit");
-      }
+  // Synchronous dispatch claims the oldest due delivery, which is not always the one just sent.
+  for (const { order, crashedRetryAt, crashedRetryFirst } of [
+    {
+      order: "B to A runs before the crashed delivery's retry",
+      crashedRetryAt: "2999-01-01T00:00:00.000Z",
+      crashedRetryFirst: false,
     },
-  });
+    {
+      order: "B to A runs after the crashed delivery's retry",
+      crashedRetryAt: "2026-01-01T00:00:00.000Z",
+      crashedRetryFirst: true,
+    },
+  ]) {
+    await t.test(order, async (t) => {
+      let associationCommits = 0;
+      const harness = await adapterHarness(t, {
+        afterAssociationCommitBeforeRouting: async () => {
+          associationCommits += 1;
+          if (associationCommits === 1) {
+            throw new Error("stop after A to B association commit");
+          }
+        },
+      });
 
-  await assert.rejects(
-    deliver(harness, HEAD_B, "head-b-crash-before-routing"),
-    /stop after A to B association commit/,
-  );
-  const atB = await harness.store.load(harness.runId);
-  assert.equal(atB.github?.headSha, HEAD_B);
-  assert.equal(atB.workspace?.headSha, HEAD_A);
-  assert.equal(atB.evidence, undefined);
-  assert.equal(atB.revalidation, undefined);
-  assert.equal(initialRevalidationPublications(atB), 0);
+      await assert.rejects(
+        deliver(harness, HEAD_B, "head-b-crash-before-routing"),
+        /stop after A to B association commit/,
+      );
+      const atB = await harness.store.load(harness.runId);
+      assert.equal(atB.github?.headSha, HEAD_B);
+      assert.equal(atB.workspace?.headSha, HEAD_A);
+      assert.equal(atB.evidence, undefined);
+      assert.equal(atB.revalidation, undefined);
+      assert.equal(initialRevalidationPublications(atB), 0);
+      await setNextAttemptAt(harness, "head-b-crash-before-routing", crashedRetryAt);
 
-  await deliver(harness, HEAD_A, "head-a-return-after-crash");
+      await deliver(harness, HEAD_A, "head-a-return-after-crash");
+      if (crashedRetryFirst) {
+        const afterRetry = await harness.store.load(harness.runId);
+        assert.equal(afterRetry.github?.headSha, HEAD_B);
+        assert.equal(afterRetry.revalidation, undefined);
+        assert.deepEqual(eventIdentity(afterRetry), eventIdentity(atB));
+        // The return delivery is still queued; sending it again dispatches it.
+        await deliver(harness, HEAD_A, "head-a-return-after-crash");
+      }
 
-  const recovered = await harness.store.load(harness.runId);
-  assert.equal(recovered.state, "CI_RUNNING");
-  assert.equal(recovered.github?.headSha, HEAD_A);
-  assert.equal(recovered.workspace?.headSha, HEAD_A);
-  assert.equal(recovered.revalidation?.originHeadSha, HEAD_A);
-  assert.equal(recovered.revalidation?.requestedHeadSha, HEAD_A);
-  assert.equal(recovered.revalidation?.returnState, "PR_REVIEW");
-  assert.equal(recovered.revalidation?.generation, 1);
-  assert.equal(initialRevalidationPublications(recovered), 1);
+      const recovered = await harness.store.load(harness.runId);
+      assert.equal(recovered.state, "CI_RUNNING");
+      assert.equal(recovered.github?.headSha, HEAD_A);
+      assert.equal(recovered.workspace?.headSha, HEAD_A);
+      assert.equal(recovered.revalidation?.originHeadSha, HEAD_A);
+      assert.equal(recovered.revalidation?.requestedHeadSha, HEAD_A);
+      assert.equal(recovered.revalidation?.returnState, "PR_REVIEW");
+      assert.equal(recovered.revalidation?.generation, 1);
+      assert.equal(initialRevalidationPublications(recovered), 1);
 
-  await deliver(harness, HEAD_A, "head-a-same-target-redelivery");
-  const redelivered = await harness.store.load(harness.runId);
-  assert.equal(redelivered.revalidation?.generation, 1);
-  assert.equal(initialRevalidationPublications(redelivered), 1);
-  assert.deepEqual(eventIdentity(redelivered), eventIdentity(recovered));
+      await deliver(harness, HEAD_A, "head-a-same-target-redelivery");
+      const redelivered = await harness.store.load(harness.runId);
+      assert.equal(redelivered.revalidation?.generation, 1);
+      assert.equal(initialRevalidationPublications(redelivered), 1);
+      assert.deepEqual(eventIdentity(redelivered), eventIdentity(recovered));
+    });
+  }
 });
 
 test("github equal-target delivery with current gate evidence remains event-free", async (t) => {
