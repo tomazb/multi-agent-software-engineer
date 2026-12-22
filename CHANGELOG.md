@@ -142,6 +142,11 @@ The project follows semantic versioning once a public release process is establi
   delayed or stale delivery can no longer overwrite a refreshed PR target base.
   `workspace.baseSha` stays the independent source HEAD captured at bootstrap, and
   `maswe github-publish-checks` still preserves the stored value.
+- The GitHub delivery inbox now re-syncs a settled delivery's state directory before a repeated
+  completion reports success and before a queue scan or startup recovery removes its queue marker.
+  A completion whose directory sync failed after the rename is no longer reported as done on the
+  next attempt. Startup removes such markers under each delivery's own journal, so a delivery
+  requeued during the startup scan keeps its marker.
 - Cursor CLI doctor classification now separates executable-unavailable, version-check failures,
   catalogue failures, role-resolution failures, skipped-prerequisite failures, probe invocation
   failures, probe transport timeouts, cleanup failures, and doctor unexpected errors.
