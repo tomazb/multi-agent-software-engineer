@@ -142,6 +142,9 @@ The project follows semantic versioning once a public release process is establi
   delayed or stale delivery can no longer overwrite a refreshed PR target base.
   `workspace.baseSha` stays the independent source HEAD captured at bootstrap, and
   `maswe github-publish-checks` still preserves the stored value.
+- Reading a run record or GitHub association index while another process saves it no longer fails with
+  `changed identity while reading` or `while opening`. The read restarts up to four times with all
+  checks repeated. Previously `maswe status` could fail or omit a run that was being saved.
 - The GitHub delivery inbox now re-syncs a settled delivery's state directory before a repeated
   completion reports success and before a queue scan or startup recovery removes its queue marker.
   A completion whose directory sync failed after the rename is no longer reported as done on the
