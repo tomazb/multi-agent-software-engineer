@@ -68,9 +68,19 @@ async function initGitRepoWithDivergentCommit(t: TestContext, prefix: string): P
   cwd: string;
   targetBaseSha: string;
   featureHeadSha: string;
+  trackWorktree: (worktreePath: string) => void;
 }> {
   const cwd = await mkdtemp(path.join(os.tmpdir(), prefix));
-  t.after(async () => rm(cwd, { recursive: true, force: true }));
+  const managedWorktrees: string[] = [];
+  t.after(async () => {
+    for (const worktreePath of managedWorktrees) {
+      await execFileAsync("git", ["worktree", "remove", "--force", worktreePath], {
+        cwd,
+      }).catch(() => undefined);
+      await rm(worktreePath, { recursive: true, force: true }).catch(() => undefined);
+    }
+    await rm(cwd, { recursive: true, force: true });
+  });
   await execFileAsync("git", ["init", "-q"], { cwd });
   await execFileAsync("git", ["config", "user.email", "maswe@example.com"], { cwd });
   await execFileAsync("git", ["config", "user.name", "MASWE"], { cwd });
@@ -82,7 +92,14 @@ async function initGitRepoWithDivergentCommit(t: TestContext, prefix: string): P
   await execFileAsync("git", ["add", "feature.txt"], { cwd });
   await execFileAsync("git", ["commit", "-qm", "seeded feature commit"], { cwd });
   const featureHeadSha = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd })).stdout.trim();
-  return { cwd, targetBaseSha, featureHeadSha };
+  return {
+    cwd,
+    targetBaseSha,
+    featureHeadSha,
+    trackWorktree: (worktreePath: string) => {
+      managedWorktrees.push(worktreePath);
+    },
+  };
 }
 
 async function setupAssociatedIsolatedRun(
@@ -90,19 +107,15 @@ async function setupAssociatedIsolatedRun(
   prefix: string,
   options: { gate?: ApprovalGate; useIsolatedWorktree?: boolean } = {},
 ) {
-  const { cwd, targetBaseSha, featureHeadSha } = await initGitRepoWithDivergentCommit(t, prefix);
+  const { cwd, targetBaseSha, featureHeadSha, trackWorktree } =
+    await initGitRepoWithDivergentCommit(t, prefix);
   const useIsolatedWorktree = options.useIsolatedWorktree ?? true;
   const config = testConfig(useIsolatedWorktree);
   const store = new FileRunStore(cwd);
   const orchestrator = new Orchestrator(cwd, config, new MockRuntime(), store);
   let run = await orchestrator.start("Core approval", "Test commit-only core approval.");
   if (run.workspace?.worktreePath) {
-    const worktreePath = run.workspace.worktreePath;
-    t.after(async () => {
-      await execFileAsync("git", ["worktree", "remove", "--force", worktreePath], {
-        cwd,
-      }).catch(() => undefined);
-    });
+    trackWorktree(run.workspace.worktreePath);
   }
   if (options.gate === "design") {
     run = await orchestrator.approve(run.id, "brainstorm");
@@ -123,7 +136,7 @@ async function setupAssociatedIsolatedRun(
   };
   await store.save(run);
   run = await store.load(run.id);
-  return { cwd, store, orchestrator, run, targetBaseSha, featureHeadSha };
+  return { cwd, store, orchestrator, run, targetBaseSha, featureHeadSha, trackWorktree };
 }
 
 function makeGitHubInput(
@@ -591,6 +604,23 @@ test("B1-11: rejects byte-identical replacement version bump, corrupted bytes, a
     commitRunApproval(store, makeGitHubInput(latestRun, "brainstorm", { commentId: 6004 })),
     { code: "ENOENT" },
   );
+
+  // Even when the repository pathname contains "digest mismatch", ENOENT stays retryable.
+  const trickyPathFixture = await setupAssociatedIsolatedRun(
+    t,
+    "maswe-b1-digest mismatch-path-",
+  );
+  const trickyRef = trickyPathFixture.run.artifacts.find(
+    (artifact) => artifact.name === "02-brainstorm.md",
+  )!;
+  await rm(path.join(trickyPathFixture.cwd, trickyRef.path));
+  await assert.rejects(
+    commitRunApproval(
+      trickyPathFixture.store,
+      makeGitHubInput(trickyPathFixture.run, "brainstorm", { commentId: 6006 }),
+    ),
+    { code: "ENOENT" },
+  );
 });
 
 test("B1-16: competing approvals and local-vs-remote race under deterministic barriers yield one applied and one stale-run-version", async (t) => {
@@ -722,12 +752,7 @@ test("B1-17/B1-19: concurrent cancel/supersede rejects stale approval, held runT
   releaseSupersede.resolve();
   const replacement = await withDeadline(supersedePromise, "supersede completed");
   if (replacement.workspace?.worktreePath) {
-    const replacementWt = replacement.workspace.worktreePath;
-    t.after(async () => {
-      await execFileAsync("git", ["worktree", "remove", "--force", replacementWt], {
-        cwd: supersedeFixture.cwd,
-      }).catch(() => undefined);
-    });
+    supersedeFixture.trackWorktree(replacement.workspace.worktreePath);
   }
 
   const afterSupersede = await withDeadline(pendingApproval, "approval after supersede");

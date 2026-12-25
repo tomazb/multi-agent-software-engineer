@@ -55,7 +55,12 @@ import {
 } from "./model-resolution.ts";
 import { renderQualityReport, runQualityChecks } from "./quality.ts";
 import { isHumanGate, isTerminal } from "./state-machine.ts";
-import { FileRunStore, type RunStore } from "./store.ts";
+import {
+  ArtifactIntegrityError,
+  FileRunStore,
+  RunVersionConflictError,
+  type RunStore,
+} from "./store.ts";
 import {
   assertRevalidationFence,
   captureRevalidationFence,
@@ -493,13 +498,11 @@ function findCommittedApprovalEvent(
 }
 
 function isDefinitiveArtifactIntegrityError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return /digest mismatch|is not valid UTF-8/i.test(error.message);
+  return error instanceof ArtifactIntegrityError;
 }
 
 function isRunVersionConflictError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return /version conflict/i.test(error.message);
+  return error instanceof RunVersionConflictError;
 }
 
 function githubContextMatchesAssociation(
