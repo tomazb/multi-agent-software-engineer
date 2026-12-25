@@ -410,7 +410,371 @@
         "from": { "$ref": "#/$defs/workflowState" },
         "to": { "$ref": "#/$defs/workflowState" },
         "details": { "type": "object" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["details"],
+            "properties": {
+              "details": {
+                "type": "object",
+                "required": ["approvalReceipt"]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "type": { "enum": ["APPROVE_BRAINSTORM", "APPROVE_DESIGN"] },
+              "details": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["approvalReceipt"],
+                "properties": {
+                  "approvalReceipt": { "$ref": "#/$defs/approvalReceipt" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["type", "details"],
+            "properties": {
+              "type": { "const": "APPROVE_BRAINSTORM" },
+              "details": {
+                "type": "object",
+                "required": ["approvalReceipt"]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "properties": {
+                  "approvalReceipt": {
+                    "properties": {
+                      "gate": { "const": "brainstorm" },
+                      "artifact": {
+                        "properties": {
+                          "logicalName": { "const": "02-brainstorm.md" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["type", "details"],
+            "properties": {
+              "type": { "const": "APPROVE_DESIGN" },
+              "details": {
+                "type": "object",
+                "required": ["approvalReceipt"]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "properties": {
+                  "approvalReceipt": {
+                    "properties": {
+                      "gate": { "const": "design" },
+                      "artifact": {
+                        "properties": {
+                          "logicalName": { "const": "03-specification-and-design.md" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "approvalReceiptArtifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["logicalName", "name", "attempt", "sha256"],
+      "properties": {
+        "logicalName": {
+          "enum": ["02-brainstorm.md", "03-specification-and-design.md"]
+        },
+        "name": { "type": "string", "minLength": 1, "pattern": "^\\S(?:.*\\S)?$" },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
       }
+    },
+    "approvalReceiptLocalActor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "const": "local-user" }
+      }
+    },
+    "approvalReceiptGitHubActor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "userId",
+        "login",
+        "repositoryId",
+        "commentId",
+        "deliveryId",
+        "semanticKey",
+        "requestIdentityDigest",
+        "performedViaGitHubApp",
+        "observedPermission",
+        "policyObservationDigest",
+        "observedAt"
+      ],
+      "properties": {
+        "kind": { "const": "github-user" },
+        "userId": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "login": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$"
+        },
+        "repositoryId": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "commentId": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "deliveryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "semanticKey": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "requestIdentityDigest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "performedViaGitHubApp": { "const": false },
+        "observedPermission": { "enum": ["write", "admin"] },
+        "policyObservationDigest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "observedAt": {
+          "type": "string",
+          "pattern": "^(?:(?:\\d{4}-(?:(?:01|03|05|07|08|10|12)-(?:0[1-9]|[12]\\d|3[01])|(?:04|06|09|11)-(?:0[1-9]|[12]\\d|30)|02-(?:0[1-9]|1\\d|2[0-8])))|(?:(?:\\d{2}(?:0[48]|[2468][048]|[13579][26])|(?:00|0[48]|[2468][048]|[13579][26])00)-02-29))T(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d\\.\\d{3}Z$"
+        }
+      }
+    },
+    "approvalReceiptLocalGitHubContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "installationId",
+        "repository",
+        "pullRequestNumber",
+        "baseSha",
+        "headSha",
+        "branch"
+      ],
+      "properties": {
+        "installationId": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "repositoryId": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "repository": { "type": "string", "pattern": "^[^/\\sA-Z]+/[^/\\sA-Z]+$" },
+        "pullRequestNumber": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "baseSha": { "type": "string", "minLength": 1, "pattern": "^\\S(?:.*\\S)?$" },
+        "headSha": { "type": "string", "minLength": 1, "pattern": "^\\S(?:.*\\S)?$" },
+        "branch": { "type": "string", "minLength": 1, "pattern": "^\\S(?:.*\\S)?$" }
+      }
+    },
+    "approvalReceiptGitHubContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "installationId",
+        "repositoryId",
+        "repository",
+        "pullRequestNumber",
+        "baseSha",
+        "headSha",
+        "branch"
+      ],
+      "properties": {
+        "installationId": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "repositoryId": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "repository": { "type": "string", "pattern": "^[^/\\sA-Z]+/[^/\\sA-Z]+$" },
+        "pullRequestNumber": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "baseSha": {
+          "type": "string",
+          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+        },
+        "headSha": {
+          "type": "string",
+          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+        },
+        "branch": { "type": "string", "minLength": 1, "pattern": "^\\S(?:.*\\S)?$" }
+      }
+    },
+    "approvalReceiptLocalWorkspaceContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["baseSha", "headSha", "branch", "useIsolatedWorktree"],
+      "properties": {
+        "baseSha": { "type": "string", "minLength": 1, "pattern": "^\\S(?:.*\\S)?$" },
+        "headSha": { "type": "string", "minLength": 1, "pattern": "^\\S(?:.*\\S)?$" },
+        "branch": { "type": "string", "minLength": 1, "pattern": "^\\S(?:.*\\S)?$" },
+        "useIsolatedWorktree": { "type": "boolean" }
+      }
+    },
+    "approvalReceiptIsolatedWorkspaceContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["baseSha", "headSha", "branch", "useIsolatedWorktree"],
+      "properties": {
+        "baseSha": {
+          "type": "string",
+          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+        },
+        "headSha": {
+          "type": "string",
+          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+        },
+        "branch": { "type": "string", "minLength": 1, "pattern": "^\\S(?:.*\\S)?$" },
+        "useIsolatedWorktree": { "const": true }
+      }
+    },
+    "approvalReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "gate",
+        "source",
+        "requestedRunVersion",
+        "artifact",
+        "actor"
+      ],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "gate": { "enum": ["brainstorm", "design"] },
+        "source": { "enum": ["local-cli", "github-pr-comment"] },
+        "requestedRunVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "artifact": { "$ref": "#/$defs/approvalReceiptArtifact" },
+        "actor": { "type": "object" },
+        "githubContext": { "type": "object" },
+        "workspaceContext": { "type": "object" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["gate"],
+            "properties": { "gate": { "const": "brainstorm" } }
+          },
+          "then": {
+            "properties": {
+              "artifact": {
+                "properties": {
+                  "logicalName": { "const": "02-brainstorm.md" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["gate"],
+            "properties": { "gate": { "const": "design" } }
+          },
+          "then": {
+            "properties": {
+              "artifact": {
+                "properties": {
+                  "logicalName": { "const": "03-specification-and-design.md" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["source"],
+            "properties": { "source": { "const": "github-pr-comment" } }
+          },
+          "then": {
+            "required": ["actor", "githubContext", "workspaceContext"],
+            "properties": {
+              "actor": { "$ref": "#/$defs/approvalReceiptGitHubActor" },
+              "githubContext": { "$ref": "#/$defs/approvalReceiptGitHubContext" },
+              "workspaceContext": {
+                "$ref": "#/$defs/approvalReceiptIsolatedWorkspaceContext"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["source"],
+            "properties": { "source": { "const": "local-cli" } }
+          },
+          "then": {
+            "properties": {
+              "actor": { "$ref": "#/$defs/approvalReceiptLocalActor" },
+              "githubContext": { "$ref": "#/$defs/approvalReceiptLocalGitHubContext" },
+              "workspaceContext": {
+                "$ref": "#/$defs/approvalReceiptLocalWorkspaceContext"
+              }
+            }
+          }
+        }
+      ]
     },
     "durableRuntimeFailureAttempt": {
       "type": "object",
