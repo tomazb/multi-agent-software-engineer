@@ -1209,3 +1209,41 @@ test("supersede creates a replacement run linked to the original", async () => {
   assert.equal(replacement.supersedes, original.id);
   assert.equal(replacement.state, "WAITING_FOR_BRAINSTORM_APPROVAL");
 });
+
+test("B1-21: local approve records a verified approvalReceipt and rejects corrupted artifact bytes before advancing", async (t) => {
+  const cwd = await initGitRepo(t, "maswe-local-approve-verified-");
+  const config = testConfig((c) => {
+    c.quality.commands = [];
+  });
+  const orchestrator = new Orchestrator(cwd, config, new MockRuntime());
+
+  const run = await orchestrator.start("Verified local approve", "Verify brainstorm bytes.");
+  assert.equal(run.state, "WAITING_FOR_BRAINSTORM_APPROVAL");
+  const brainstormRef = run.artifacts.find((artifact) => artifact.name === "02-brainstorm.md");
+  assert.ok(brainstormRef);
+  const artifactPath = path.join(cwd, brainstormRef.path);
+  const originalBytes = await readFile(artifactPath);
+
+  await writeFile(artifactPath, Buffer.concat([originalBytes, Buffer.from("tampered\n", "utf8")]));
+  await assert.rejects(
+    orchestrator.approve(run.id, "brainstorm"),
+    /digest mismatch|artifact/i,
+  );
+  assert.equal((await orchestrator.store.load(run.id)).state, "WAITING_FOR_BRAINSTORM_APPROVAL");
+
+  await writeFile(artifactPath, originalBytes);
+  const approved = await orchestrator.approve(run.id, "brainstorm");
+  assert.equal(approved.state, "WAITING_FOR_DESIGN_APPROVAL");
+  const approveEvent = approved.events.find((event) => event.type === "APPROVE_BRAINSTORM");
+  assert.equal(approveEvent?.actor, "user");
+  const receipt = approveEvent?.details?.approvalReceipt as Record<string, unknown> | undefined;
+  assert.equal(receipt?.source, "local-cli");
+  assert.equal(receipt?.gate, "brainstorm");
+  assert.equal(receipt?.requestedRunVersion, run.version);
+  assert.deepEqual(receipt?.artifact, {
+    logicalName: "02-brainstorm.md",
+    name: brainstormRef.name,
+    attempt: brainstormRef.attempt,
+    sha256: brainstormRef.sha256,
+  });
+});

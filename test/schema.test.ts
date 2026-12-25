@@ -1526,3 +1526,422 @@ test("config schema validates doctorProbeTimeoutMs bounds and integer type", asy
     /integer/,
   );
 });
+
+test("run-record schema and migration enforce closed source-conditional APPROVE_* approvalReceipt contracts", async (t) => {
+  const schema = JSON.parse(
+    await readFile(path.join(process.cwd(), "schemas/run-record.schema.json"), "utf8"),
+  ) as JsonSchema;
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "maswe-schema-approval-receipt-"));
+  t.after(async () => rm(cwd, { recursive: true, force: true }));
+  const baseRun = await new FileRunStore(cwd).create("approval receipt", "schema check", DEFAULT_CONFIG);
+  const sha = "a".repeat(64);
+  const commitSha = "b".repeat(40);
+  const baseSha = "c".repeat(40);
+  const prBaseSha = "d".repeat(40);
+  const semanticKey = "e".repeat(64);
+  const requestIdentityDigest = `sha256:${"1".repeat(64)}`;
+  const policyObservationDigest = `sha256:${"2".repeat(64)}`;
+  const observedAt = "2026-12-03T12:00:00.000Z";
+
+  const makeRunWithEvent = (event: Record<string, unknown>) => {
+    const candidate = structuredClone(baseRun) as unknown as Record<string, unknown>;
+    candidate.events = [event];
+    return candidate;
+  };
+
+  // Historical APPROVE_* events without details stay valid and are not upgraded.
+  for (const [type, from, to] of [
+    ["APPROVE_BRAINSTORM", "WAITING_FOR_BRAINSTORM_APPROVAL", "DESIGNING"],
+    ["APPROVE_DESIGN", "WAITING_FOR_DESIGN_APPROVAL", "BUILDING"],
+  ] as const) {
+    const historical = makeRunWithEvent({
+      id: `evt-historical-${type}`,
+      at: observedAt,
+      type,
+      actor: "user",
+      from,
+      to,
+    });
+    assert.doesNotThrow(() => assertMatches(schema, schema, historical, `historical ${type}`));
+    const migrated = migrateRunRecord(historical);
+    assert.equal(migrated.events[0]?.details, undefined);
+  }
+
+  const validLocalBrainstorm = {
+    schemaVersion: 1,
+    gate: "brainstorm",
+    source: "local-cli",
+    requestedRunVersion: 2,
+    artifact: {
+      logicalName: "02-brainstorm.md",
+      name: "02-brainstorm.md",
+      attempt: 1,
+      sha256: sha,
+    },
+    actor: { kind: "local-user" },
+    workspaceContext: {
+      baseSha: "not-a-git-repository",
+      headSha: "not-a-git-repository",
+      branch: "not-a-git-repository",
+      useIsolatedWorktree: false,
+    },
+  };
+
+  const validRemoteDesign = {
+    schemaVersion: 1,
+    gate: "design",
+    source: "github-pr-comment",
+    requestedRunVersion: 5,
+    artifact: {
+      logicalName: "03-specification-and-design.md",
+      name: "03-specification-and-design.md",
+      attempt: 2,
+      sha256: sha,
+    },
+    actor: {
+      kind: "github-user",
+      userId: 1279460,
+      login: "tomazb",
+      repositoryId: 1308655205,
+      commentId: 987654321,
+      deliveryId: "delivery-123.abc_1",
+      semanticKey,
+      requestIdentityDigest,
+      performedViaGitHubApp: false,
+      observedPermission: "admin",
+      policyObservationDigest,
+      observedAt,
+    },
+    githubContext: {
+      installationId: 44,
+      repositoryId: 1308655205,
+      repository: "tomazb/multi-agent-software-engineer",
+      pullRequestNumber: 42,
+      baseSha: prBaseSha,
+      headSha: commitSha,
+      branch: `maswe/${baseRun.id}`,
+    },
+    workspaceContext: {
+      baseSha,
+      headSha: commitSha,
+      branch: `maswe/${baseRun.id}`,
+      useIsolatedWorktree: true,
+    },
+  };
+
+  for (const [label, event] of [
+    [
+      "valid local brainstorm receipt",
+      {
+        id: "evt-local",
+        at: observedAt,
+        type: "APPROVE_BRAINSTORM",
+        actor: "user",
+        from: "WAITING_FOR_BRAINSTORM_APPROVAL",
+        to: "DESIGNING",
+        details: { approvalReceipt: validLocalBrainstorm },
+      },
+    ],
+    [
+      "valid remote design receipt",
+      {
+        id: "evt-remote",
+        at: observedAt,
+        type: "APPROVE_DESIGN",
+        actor: "github",
+        from: "WAITING_FOR_DESIGN_APPROVAL",
+        to: "BUILDING",
+        details: { approvalReceipt: validRemoteDesign },
+      },
+    ],
+  ] as const) {
+    const candidate = makeRunWithEvent(event);
+    assert.doesNotThrow(() => assertMatches(schema, schema, candidate, label), label);
+    assert.doesNotThrow(() => migrateRunRecord(candidate), label);
+  }
+
+  const invalidReceipts: Array<[string, () => Record<string, unknown>]> = [
+    [
+      "remote missing workspaceContext",
+      () => {
+        const receipt = structuredClone(validRemoteDesign) as Record<string, unknown>;
+        delete receipt.workspaceContext;
+        return {
+          id: "evt-1",
+          at: observedAt,
+          type: "APPROVE_DESIGN",
+          actor: "github",
+          from: "WAITING_FOR_DESIGN_APPROVAL",
+          to: "BUILDING",
+          details: { approvalReceipt: receipt },
+        };
+      },
+    ],
+    [
+      "remote missing githubContext",
+      () => {
+        const receipt = structuredClone(validRemoteDesign) as Record<string, unknown>;
+        delete receipt.githubContext;
+        return {
+          id: "evt-2",
+          at: observedAt,
+          type: "APPROVE_DESIGN",
+          actor: "github",
+          from: "WAITING_FOR_DESIGN_APPROVAL",
+          to: "BUILDING",
+          details: { approvalReceipt: receipt },
+        };
+      },
+    ],
+    [
+      "remote useIsolatedWorktree false",
+      () => {
+        const receipt = structuredClone(validRemoteDesign);
+        (receipt.workspaceContext as Record<string, unknown>).useIsolatedWorktree = false;
+        return {
+          id: "evt-3",
+          at: observedAt,
+          type: "APPROVE_DESIGN",
+          actor: "github",
+          from: "WAITING_FOR_DESIGN_APPROVAL",
+          to: "BUILDING",
+          details: { approvalReceipt: receipt },
+        };
+      },
+    ],
+    [
+      "remote missing observedPermission",
+      () => {
+        const receipt = structuredClone(validRemoteDesign);
+        delete (receipt.actor as Record<string, unknown>).observedPermission;
+        return {
+          id: "evt-4",
+          at: observedAt,
+          type: "APPROVE_DESIGN",
+          actor: "github",
+          from: "WAITING_FOR_DESIGN_APPROVAL",
+          to: "BUILDING",
+          details: { approvalReceipt: receipt },
+        };
+      },
+    ],
+    [
+      "remote missing policyObservationDigest",
+      () => {
+        const receipt = structuredClone(validRemoteDesign);
+        delete (receipt.actor as Record<string, unknown>).policyObservationDigest;
+        return {
+          id: "evt-5",
+          at: observedAt,
+          type: "APPROVE_DESIGN",
+          actor: "github",
+          from: "WAITING_FOR_DESIGN_APPROVAL",
+          to: "BUILDING",
+          details: { approvalReceipt: receipt },
+        };
+      },
+    ],
+    [
+      "remote performedViaGitHubApp true",
+      () => {
+        const receipt = structuredClone(validRemoteDesign);
+        (receipt.actor as Record<string, unknown>).performedViaGitHubApp = true;
+        return {
+          id: "evt-6",
+          at: observedAt,
+          type: "APPROVE_DESIGN",
+          actor: "github",
+          from: "WAITING_FOR_DESIGN_APPROVAL",
+          to: "BUILDING",
+          details: { approvalReceipt: receipt },
+        };
+      },
+    ],
+    [
+      "remote missing semanticKey",
+      () => {
+        const receipt = structuredClone(validRemoteDesign);
+        delete (receipt.actor as Record<string, unknown>).semanticKey;
+        return {
+          id: "evt-7",
+          at: observedAt,
+          type: "APPROVE_DESIGN",
+          actor: "github",
+          from: "WAITING_FOR_DESIGN_APPROVAL",
+          to: "BUILDING",
+          details: { approvalReceipt: receipt },
+        };
+      },
+    ],
+    [
+      "remote missing requestIdentityDigest",
+      () => {
+        const receipt = structuredClone(validRemoteDesign);
+        delete (receipt.actor as Record<string, unknown>).requestIdentityDigest;
+        return {
+          id: "evt-8",
+          at: observedAt,
+          type: "APPROVE_DESIGN",
+          actor: "github",
+          from: "WAITING_FOR_DESIGN_APPROVAL",
+          to: "BUILDING",
+          details: { approvalReceipt: receipt },
+        };
+      },
+    ],
+    [
+      "unknown field inside approvalReceipt",
+      () => ({
+        id: "evt-9",
+        at: observedAt,
+        type: "APPROVE_BRAINSTORM",
+        actor: "user",
+        from: "WAITING_FOR_BRAINSTORM_APPROVAL",
+        to: "DESIGNING",
+        details: { approvalReceipt: { ...structuredClone(validLocalBrainstorm), token: "secret" } },
+      }),
+    ],
+    [
+      "unknown sibling field alongside approvalReceipt",
+      () => ({
+        id: "evt-10",
+        at: observedAt,
+        type: "APPROVE_BRAINSTORM",
+        actor: "user",
+        from: "WAITING_FOR_BRAINSTORM_APPROVAL",
+        to: "DESIGNING",
+        details: { approvalReceipt: structuredClone(validLocalBrainstorm), rawToken: "secret" },
+      }),
+    ],
+    [
+      "non-APPROVE event carrying approvalReceipt",
+      () => ({
+        id: "evt-11",
+        at: observedAt,
+        type: "START",
+        actor: "user",
+        from: "CREATED",
+        to: "BRAINSTORMING",
+        details: { approvalReceipt: structuredClone(validLocalBrainstorm) },
+      }),
+    ],
+    [
+      "invalid artifact sha256",
+      () => {
+        const receipt = structuredClone(validLocalBrainstorm);
+        receipt.artifact.sha256 = "A".repeat(64);
+        return {
+          id: "evt-12",
+          at: observedAt,
+          type: "APPROVE_BRAINSTORM",
+          actor: "user",
+          from: "WAITING_FOR_BRAINSTORM_APPROVAL",
+          to: "DESIGNING",
+          details: { approvalReceipt: receipt },
+        };
+      },
+    ],
+    [
+      "mismatched gate vs event type",
+      () => ({
+        id: "evt-13",
+        at: observedAt,
+        type: "APPROVE_BRAINSTORM",
+        actor: "github",
+        from: "WAITING_FOR_BRAINSTORM_APPROVAL",
+        to: "DESIGNING",
+        details: { approvalReceipt: structuredClone(validRemoteDesign) },
+      }),
+    ],
+    [
+      "mismatched artifact logicalName vs gate",
+      () => {
+        const receipt = structuredClone(validLocalBrainstorm);
+        receipt.artifact.logicalName = "03-specification-and-design.md";
+        return {
+          id: "evt-14",
+          at: observedAt,
+          type: "APPROVE_BRAINSTORM",
+          actor: "user",
+          from: "WAITING_FOR_BRAINSTORM_APPROVAL",
+          to: "DESIGNING",
+          details: { approvalReceipt: receipt },
+        };
+      },
+    ],
+    [
+      "non-positive requestedRunVersion",
+      () => {
+        const receipt = structuredClone(validLocalBrainstorm);
+        receipt.requestedRunVersion = 0;
+        return {
+          id: "evt-15",
+          at: observedAt,
+          type: "APPROVE_BRAINSTORM",
+          actor: "user",
+          from: "WAITING_FOR_BRAINSTORM_APPROVAL",
+          to: "DESIGNING",
+          details: { approvalReceipt: receipt },
+        };
+      },
+    ],
+    [
+      "impossible observedAt calendar date",
+      () => {
+        const receipt = structuredClone(validRemoteDesign);
+        receipt.actor.observedAt = "2025-02-29T12:00:00.000Z";
+        return {
+          id: "evt-16",
+          at: observedAt,
+          type: "APPROVE_DESIGN",
+          actor: "github",
+          from: "WAITING_FOR_DESIGN_APPROVAL",
+          to: "BUILDING",
+          details: { approvalReceipt: receipt },
+        };
+      },
+    ],
+    [
+      "local-cli source paired with github-user actor",
+      () => ({
+        id: "evt-17",
+        at: observedAt,
+        type: "APPROVE_DESIGN",
+        actor: "user",
+        from: "WAITING_FOR_DESIGN_APPROVAL",
+        to: "BUILDING",
+        details: {
+          approvalReceipt: {
+            ...structuredClone(validRemoteDesign),
+            source: "local-cli",
+          },
+        },
+      }),
+    ],
+  ];
+
+  for (const [label, buildEvent] of invalidReceipts) {
+    const candidate = makeRunWithEvent(buildEvent());
+    assert.throws(() => assertMatches(schema, schema, candidate, label), Error, `schema: ${label}`);
+    assert.throws(() => migrateRunRecord(candidate), Error, `runtime: ${label}`);
+  }
+
+  // Runtime cross-field check: actor.repositoryId must equal githubContext.repositoryId.
+  const mismatchedRepo = structuredClone(validRemoteDesign);
+  mismatchedRepo.actor.repositoryId = 999;
+  assert.throws(
+    () =>
+      migrateRunRecord(
+        makeRunWithEvent({
+          id: "evt-18",
+          at: observedAt,
+          type: "APPROVE_DESIGN",
+          actor: "github",
+          from: "WAITING_FOR_DESIGN_APPROVAL",
+          to: "BUILDING",
+          details: { approvalReceipt: mismatchedRepo },
+        }),
+      ),
+    /repositoryId/i,
+  );
+});

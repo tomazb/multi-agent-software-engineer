@@ -3,6 +3,15 @@ import path from "node:path";
 import {
   WORKFLOW_EVENTS,
   WORKFLOW_STATES,
+  type ApprovalArtifactLogicalName,
+  type ApprovalGate,
+  type ApprovalReceipt,
+  type ApprovalReceiptArtifact,
+  type ApprovalReceiptGitHubActor,
+  type ApprovalReceiptGitHubContext,
+  type ApprovalReceiptIsolatedWorkspaceContext,
+  type ApprovalReceiptLocalGitHubContext,
+  type ApprovalReceiptWorkspaceContext,
   type ArtifactReference,
   type MasweConfig,
   type RunRecord,
@@ -356,6 +365,368 @@ function validateEvidence(value: unknown): NonNullable<RunRecord["evidence"]> {
   return result;
 }
 
+function positiveRunRecordInteger(value: unknown, label: string): number {
+  if (!Number.isSafeInteger(value) || Number(value) < 1) {
+    throw new Error(`${label} must be a positive safe integer`);
+  }
+  return Number(value);
+}
+
+function canonicalSha256PrefixedDigest(value: unknown, label: string): string {
+  const result = canonicalNonEmptyString(value, label);
+  if (!/^sha256:[a-f0-9]{64}$/.test(result)) {
+    throw new Error(`${label} must be a canonical sha256 digest`);
+  }
+  return result;
+}
+
+function canonicalRepositorySlug(value: unknown, label: string): string {
+  const result = canonicalNonEmptyString(value, label);
+  if (!/^[^/\s]+\/[^/\s]+$/.test(result) || result !== result.toLowerCase()) {
+    throw new Error(`${label} must be a canonical lowercase owner/repo string`);
+  }
+  return result;
+}
+
+function canonicalGitHubLogin(value: unknown, label: string): string {
+  const result = canonicalNonEmptyString(value, label);
+  if (result.length > 256 || /[\s\u0000-\u001f\u007f]/.test(result)) {
+    throw new Error(`${label} must be a canonical GitHub login`);
+  }
+  return result;
+}
+
+function canonicalDeliveryId(value: unknown, label: string): string {
+  const result = canonicalNonEmptyString(value, label);
+  if (result.length > 256 || !/^[A-Za-z0-9._-]+$/.test(result)) {
+    throw new Error(`${label} must be a safe GitHub delivery id`);
+  }
+  return result;
+}
+
+function expectedArtifactLogicalNameForGate(gate: ApprovalGate): ApprovalArtifactLogicalName {
+  return gate === "brainstorm" ? "02-brainstorm.md" : "03-specification-and-design.md";
+}
+
+function validateApprovalReceiptArtifact(
+  value: unknown,
+  gate: ApprovalGate,
+  label: string,
+): ApprovalReceiptArtifact {
+  const artifact = exactObject(
+    value,
+    `${label}.artifact`,
+    ["logicalName", "name", "attempt", "sha256"],
+  );
+  const expectedLogicalName = expectedArtifactLogicalNameForGate(gate);
+  if (artifact.logicalName !== expectedLogicalName) {
+    throw new Error(
+      `${label}.artifact.logicalName must be ${expectedLogicalName} for gate ${gate}`,
+    );
+  }
+  return {
+    logicalName: expectedLogicalName,
+    name: canonicalNonEmptyString(artifact.name, `${label}.artifact.name`),
+    attempt: positiveRunRecordInteger(artifact.attempt, `${label}.artifact.attempt`),
+    sha256: canonicalLowerHex(artifact.sha256, `${label}.artifact.sha256`, [64]),
+  };
+}
+
+function validateApprovalReceiptGitHubActor(
+  value: unknown,
+  label: string,
+): ApprovalReceiptGitHubActor {
+  const actor = exactObject(value, `${label}.actor`, [
+    "kind",
+    "userId",
+    "login",
+    "repositoryId",
+    "commentId",
+    "deliveryId",
+    "semanticKey",
+    "requestIdentityDigest",
+    "performedViaGitHubApp",
+    "observedPermission",
+    "policyObservationDigest",
+    "observedAt",
+  ]);
+  if (actor.kind !== "github-user") {
+    throw new Error(`${label}.actor.kind must be github-user`);
+  }
+  if (actor.performedViaGitHubApp !== false) {
+    throw new Error(`${label}.actor.performedViaGitHubApp must be false`);
+  }
+  if (actor.observedPermission !== "write" && actor.observedPermission !== "admin") {
+    throw new Error(`${label}.actor.observedPermission must be write or admin`);
+  }
+  return {
+    kind: "github-user",
+    userId: positiveRunRecordInteger(actor.userId, `${label}.actor.userId`),
+    login: canonicalGitHubLogin(actor.login, `${label}.actor.login`),
+    repositoryId: positiveRunRecordInteger(actor.repositoryId, `${label}.actor.repositoryId`),
+    commentId: positiveRunRecordInteger(actor.commentId, `${label}.actor.commentId`),
+    deliveryId: canonicalDeliveryId(actor.deliveryId, `${label}.actor.deliveryId`),
+    semanticKey: canonicalLowerHex(actor.semanticKey, `${label}.actor.semanticKey`, [64]),
+    requestIdentityDigest: canonicalSha256PrefixedDigest(
+      actor.requestIdentityDigest,
+      `${label}.actor.requestIdentityDigest`,
+    ),
+    performedViaGitHubApp: false,
+    observedPermission: actor.observedPermission,
+    policyObservationDigest: canonicalSha256PrefixedDigest(
+      actor.policyObservationDigest,
+      `${label}.actor.policyObservationDigest`,
+    ),
+    observedAt: canonicalTerminalCleanupTimestamp(
+      actor.observedAt,
+      `${label}.actor.observedAt`,
+    ),
+  };
+}
+
+function validateApprovalReceiptGitHubContext(
+  value: unknown,
+  label: string,
+): ApprovalReceiptGitHubContext {
+  const context = exactObject(value, `${label}.githubContext`, [
+    "installationId",
+    "repositoryId",
+    "repository",
+    "pullRequestNumber",
+    "baseSha",
+    "headSha",
+    "branch",
+  ]);
+  return {
+    installationId: positiveRunRecordInteger(
+      context.installationId,
+      `${label}.githubContext.installationId`,
+    ),
+    repositoryId: positiveRunRecordInteger(
+      context.repositoryId,
+      `${label}.githubContext.repositoryId`,
+    ),
+    repository: canonicalRepositorySlug(
+      context.repository,
+      `${label}.githubContext.repository`,
+    ),
+    pullRequestNumber: positiveRunRecordInteger(
+      context.pullRequestNumber,
+      `${label}.githubContext.pullRequestNumber`,
+    ),
+    baseSha: canonicalGitObjectName(
+      context.baseSha,
+      `${label}.githubContext.baseSha`,
+      false,
+    ),
+    headSha: canonicalGitObjectName(
+      context.headSha,
+      `${label}.githubContext.headSha`,
+      false,
+    ),
+    branch: canonicalNonEmptyString(context.branch, `${label}.githubContext.branch`),
+  };
+}
+
+function validateApprovalReceiptLocalGitHubContext(
+  value: unknown,
+  label: string,
+): ApprovalReceiptLocalGitHubContext {
+  const context = exactObject(
+    value,
+    `${label}.githubContext`,
+    [
+      "installationId",
+      "repositoryId",
+      "repository",
+      "pullRequestNumber",
+      "baseSha",
+      "headSha",
+      "branch",
+    ],
+    ["installationId", "repository", "pullRequestNumber", "baseSha", "headSha", "branch"],
+  );
+  return {
+    installationId: positiveRunRecordInteger(
+      context.installationId,
+      `${label}.githubContext.installationId`,
+    ),
+    ...(context.repositoryId !== undefined
+      ? {
+          repositoryId: positiveRunRecordInteger(
+            context.repositoryId,
+            `${label}.githubContext.repositoryId`,
+          ),
+        }
+      : {}),
+    repository: canonicalRepositorySlug(
+      context.repository,
+      `${label}.githubContext.repository`,
+    ),
+    pullRequestNumber: positiveRunRecordInteger(
+      context.pullRequestNumber,
+      `${label}.githubContext.pullRequestNumber`,
+    ),
+    baseSha: canonicalNonEmptyString(context.baseSha, `${label}.githubContext.baseSha`),
+    headSha: canonicalNonEmptyString(context.headSha, `${label}.githubContext.headSha`),
+    branch: canonicalNonEmptyString(context.branch, `${label}.githubContext.branch`),
+  };
+}
+
+function validateApprovalReceiptIsolatedWorkspaceContext(
+  value: unknown,
+  label: string,
+): ApprovalReceiptIsolatedWorkspaceContext {
+  const context = exactObject(value, `${label}.workspaceContext`, [
+    "baseSha",
+    "headSha",
+    "branch",
+    "useIsolatedWorktree",
+  ]);
+  if (context.useIsolatedWorktree !== true) {
+    throw new Error(`${label}.workspaceContext.useIsolatedWorktree must be true`);
+  }
+  return {
+    baseSha: canonicalGitObjectName(
+      context.baseSha,
+      `${label}.workspaceContext.baseSha`,
+      false,
+    ),
+    headSha: canonicalGitObjectName(
+      context.headSha,
+      `${label}.workspaceContext.headSha`,
+      false,
+    ),
+    branch: canonicalNonEmptyString(context.branch, `${label}.workspaceContext.branch`),
+    useIsolatedWorktree: true,
+  };
+}
+
+function validateApprovalReceiptLocalWorkspaceContext(
+  value: unknown,
+  label: string,
+): ApprovalReceiptWorkspaceContext {
+  const context = exactObject(value, `${label}.workspaceContext`, [
+    "baseSha",
+    "headSha",
+    "branch",
+    "useIsolatedWorktree",
+  ]);
+  if (typeof context.useIsolatedWorktree !== "boolean") {
+    throw new Error(`${label}.workspaceContext.useIsolatedWorktree must be a boolean`);
+  }
+  return {
+    baseSha: canonicalNonEmptyString(context.baseSha, `${label}.workspaceContext.baseSha`),
+    headSha: canonicalNonEmptyString(context.headSha, `${label}.workspaceContext.headSha`),
+    branch: canonicalNonEmptyString(context.branch, `${label}.workspaceContext.branch`),
+    useIsolatedWorktree: context.useIsolatedWorktree,
+  };
+}
+
+export function validateApprovalReceipt(
+  value: unknown,
+  expectedEventType?: "APPROVE_BRAINSTORM" | "APPROVE_DESIGN",
+  label = "approvalReceipt",
+): ApprovalReceipt {
+  const receipt = exactObject(
+    value,
+    label,
+    [
+      "schemaVersion",
+      "gate",
+      "source",
+      "requestedRunVersion",
+      "artifact",
+      "actor",
+      "githubContext",
+      "workspaceContext",
+    ],
+    ["schemaVersion", "gate", "source", "requestedRunVersion", "artifact", "actor"],
+  );
+  if (receipt.schemaVersion !== 1) {
+    throw new Error(`${label}.schemaVersion must be 1`);
+  }
+  if (receipt.gate !== "brainstorm" && receipt.gate !== "design") {
+    throw new Error(`${label}.gate must be brainstorm or design`);
+  }
+  const gate: ApprovalGate = receipt.gate;
+  if (expectedEventType !== undefined) {
+    const expectedGate: ApprovalGate =
+      expectedEventType === "APPROVE_BRAINSTORM" ? "brainstorm" : "design";
+    if (gate !== expectedGate) {
+      throw new Error(`${label}.gate must be ${expectedGate} for ${expectedEventType}`);
+    }
+  }
+  const requestedRunVersion = positiveRunRecordInteger(
+    receipt.requestedRunVersion,
+    `${label}.requestedRunVersion`,
+  );
+  const artifact = validateApprovalReceiptArtifact(receipt.artifact, gate, label);
+
+  if (receipt.source === "github-pr-comment") {
+    if (!("githubContext" in receipt)) {
+      throw new Error(`${label}.githubContext is required for github-pr-comment`);
+    }
+    if (!("workspaceContext" in receipt)) {
+      throw new Error(`${label}.workspaceContext is required for github-pr-comment`);
+    }
+    const actor = validateApprovalReceiptGitHubActor(receipt.actor, label);
+    const githubContext = validateApprovalReceiptGitHubContext(receipt.githubContext, label);
+    if (actor.repositoryId !== githubContext.repositoryId) {
+      throw new Error(
+        `${label}.actor.repositoryId must match ${label}.githubContext.repositoryId`,
+      );
+    }
+    const workspaceContext = validateApprovalReceiptIsolatedWorkspaceContext(
+      receipt.workspaceContext,
+      label,
+    );
+    return {
+      schemaVersion: 1,
+      gate,
+      source: "github-pr-comment",
+      requestedRunVersion,
+      artifact,
+      actor,
+      githubContext,
+      workspaceContext,
+    };
+  }
+
+  if (receipt.source === "local-cli") {
+    const actor = exactObject(receipt.actor, `${label}.actor`, ["kind"]);
+    if (actor.kind !== "local-user") {
+      throw new Error(`${label}.actor.kind must be local-user`);
+    }
+    return {
+      schemaVersion: 1,
+      gate,
+      source: "local-cli",
+      requestedRunVersion,
+      artifact,
+      actor: { kind: "local-user" },
+      ...(receipt.githubContext !== undefined
+        ? {
+            githubContext: validateApprovalReceiptLocalGitHubContext(
+              receipt.githubContext,
+              label,
+            ),
+          }
+        : {}),
+      ...(receipt.workspaceContext !== undefined
+        ? {
+            workspaceContext: validateApprovalReceiptLocalWorkspaceContext(
+              receipt.workspaceContext,
+              label,
+            ),
+          }
+        : {}),
+    };
+  }
+
+  throw new Error(`${label}.source must be local-cli or github-pr-comment`);
+}
+
 function validateEvents(value: unknown): WorkflowEvent[] {
   if (!Array.isArray(value)) throw new Error("Run record events must be an array");
   return value.map((item, index) => {
@@ -380,16 +751,35 @@ function validateEvents(value: unknown): WorkflowEvent[] {
     ) {
       throw new Error(`Run record event[${index}].details must be an object`);
     }
+    const eventType = event.type as WorkflowEventType;
+    let validatedDetails = event.details as Record<string, unknown> | undefined;
+    if (validatedDetails !== undefined && Object.hasOwn(validatedDetails, "approvalReceipt")) {
+      if (eventType !== "APPROVE_BRAINSTORM" && eventType !== "APPROVE_DESIGN") {
+        throw new Error(
+          `Run record event[${index}].details.approvalReceipt is allowed only on APPROVE_* events`,
+        );
+      }
+      const closedDetails = exactObject(
+        validatedDetails,
+        `run record event[${index}].details`,
+        ["approvalReceipt"],
+      );
+      validatedDetails = {
+        approvalReceipt: validateApprovalReceipt(
+          closedDetails.approvalReceipt,
+          eventType,
+          `run record event[${index}].details.approvalReceipt`,
+        ),
+      };
+    }
     return {
       id: requiredRunRecordString(event.id, `Run record event[${index}].id`, false),
       at: requiredRunRecordString(event.at, `Run record event[${index}].at`),
-      type: event.type as WorkflowEventType,
+      type: eventType,
       actor: requiredRunRecordString(event.actor, `Run record event[${index}].actor`),
       from: event.from as WorkflowState,
       to: event.to as WorkflowState,
-      ...(event.details !== undefined
-        ? { details: event.details as Record<string, unknown> }
-        : {}),
+      ...(validatedDetails !== undefined ? { details: validatedDetails } : {}),
     };
   });
 }

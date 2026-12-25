@@ -147,6 +147,149 @@ export interface WorkflowEvent {
   details?: Record<string, unknown>;
 }
 
+export type ApprovalGate = "brainstorm" | "design";
+export type ApprovalArtifactLogicalName =
+  | "02-brainstorm.md"
+  | "03-specification-and-design.md";
+export type ApprovalReceiptSource = "local-cli" | "github-pr-comment";
+
+export interface ApprovalReceiptArtifact {
+  logicalName: ApprovalArtifactLogicalName;
+  name: string;
+  attempt: number;
+  sha256: string;
+}
+
+export interface ApprovalReceiptLocalActor {
+  kind: "local-user";
+}
+
+export interface ApprovalReceiptGitHubActor {
+  kind: "github-user";
+  userId: number;
+  login: string;
+  repositoryId: number;
+  commentId: number;
+  deliveryId: string;
+  semanticKey: string;
+  requestIdentityDigest: string;
+  performedViaGitHubApp: false;
+  observedPermission: "write" | "admin";
+  policyObservationDigest: string;
+  observedAt: string;
+}
+
+export interface ApprovalReceiptLocalGitHubContext {
+  installationId: number;
+  repositoryId?: number;
+  repository: string;
+  pullRequestNumber: number;
+  baseSha: string;
+  headSha: string;
+  branch: string;
+}
+
+export interface ApprovalReceiptGitHubContext {
+  installationId: number;
+  repositoryId: number;
+  repository: string;
+  pullRequestNumber: number;
+  baseSha: string;
+  headSha: string;
+  branch: string;
+}
+
+export interface ApprovalReceiptWorkspaceContext {
+  baseSha: string;
+  headSha: string;
+  branch: string;
+  useIsolatedWorktree: boolean;
+}
+
+export interface ApprovalReceiptIsolatedWorkspaceContext {
+  baseSha: string;
+  headSha: string;
+  branch: string;
+  useIsolatedWorktree: true;
+}
+
+export interface LocalApprovalReceipt {
+  schemaVersion: 1;
+  gate: ApprovalGate;
+  source: "local-cli";
+  requestedRunVersion: number;
+  artifact: ApprovalReceiptArtifact;
+  actor: ApprovalReceiptLocalActor;
+  githubContext?: ApprovalReceiptLocalGitHubContext;
+  workspaceContext?: ApprovalReceiptWorkspaceContext;
+}
+
+export interface GitHubApprovalReceipt {
+  schemaVersion: 1;
+  gate: ApprovalGate;
+  source: "github-pr-comment";
+  requestedRunVersion: number;
+  artifact: ApprovalReceiptArtifact;
+  actor: ApprovalReceiptGitHubActor;
+  githubContext: ApprovalReceiptGitHubContext;
+  workspaceContext: ApprovalReceiptIsolatedWorkspaceContext;
+}
+
+export type ApprovalReceipt = LocalApprovalReceipt | GitHubApprovalReceipt;
+
+export type CommitApprovalRejectReason =
+  | "run-superseded"
+  | "wrong-state"
+  | "stale-run-version"
+  | "unsupported-workspace-mode"
+  | "artifact-missing"
+  | "artifact-digest-mismatch"
+  | "stale-context";
+
+interface CommitApprovalInputBase {
+  runId: string;
+  gate: ApprovalGate;
+  expectedRunVersion: number;
+  expectedArtifactSha256: string;
+  expectedArtifactAttempt?: number;
+}
+
+export interface CommitLocalApprovalInput extends CommitApprovalInputBase {
+  source: "local-cli";
+  actor: ApprovalReceiptLocalActor;
+  githubContext?: ApprovalReceiptLocalGitHubContext;
+}
+
+export interface CommitGitHubApprovalInput extends CommitApprovalInputBase {
+  source: "github-pr-comment";
+  actor: ApprovalReceiptGitHubActor;
+  githubContext: ApprovalReceiptGitHubContext;
+}
+
+export type CommitApprovalInput =
+  | CommitLocalApprovalInput
+  | CommitGitHubApprovalInput;
+
+export type CommitApprovalResult =
+  | {
+      outcome: "applied";
+      run: RunRecord;
+      receipt: ApprovalReceipt;
+      eventId: string;
+    }
+  | {
+      outcome: "already-applied";
+      run: RunRecord;
+      receipt: ApprovalReceipt;
+      eventId: string;
+    }
+  | {
+      outcome: "rejected";
+      reason: CommitApprovalRejectReason;
+      runVersion: number;
+      message: string;
+    };
+
 export interface ArtifactReference {
   name: string;
   logicalName: string;

@@ -126,6 +126,29 @@ export interface RunStore {
 
 export type RunPresence = "absent" | "present" | "unsettled";
 
+export class ArtifactIntegrityError extends Error {
+  readonly code: "ARTIFACT_DIGEST_MISMATCH" | "ARTIFACT_INVALID_UTF8";
+
+  constructor(
+    code: "ARTIFACT_DIGEST_MISMATCH" | "ARTIFACT_INVALID_UTF8",
+    message: string,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = "ArtifactIntegrityError";
+    this.code = code;
+  }
+}
+
+export class RunVersionConflictError extends Error {
+  readonly code = "RUN_VERSION_CONFLICT";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "RunVersionConflictError";
+  }
+}
+
 export interface CreateRunOptions {
   workspaceBootstrap?: WorkspaceBootstrapIntent;
   supersedes?: string;
@@ -916,7 +939,7 @@ export class FileRunStore implements RunStore {
     await this.withLock(run.id, async () => {
       const onDisk = await this.readRunFile(run.id);
       if (onDisk.version !== run.version) {
-        throw new Error(
+        throw new RunVersionConflictError(
           `Run ${run.id} version conflict: expected ${run.version}, on disk ${onDisk.version}`,
         );
       }
@@ -1125,7 +1148,8 @@ export class FileRunStore implements RunStore {
     await this.requireOrdinaryArtifactNamespace(run.id);
     const digest = sha256(bytes);
     if (digest !== reference.sha256) {
-      throw new Error(
+      throw new ArtifactIntegrityError(
+        "ARTIFACT_DIGEST_MISMATCH",
         `Artifact ${reference.name} digest mismatch: expected ${reference.sha256}, got ${digest}`,
       );
     }
@@ -1133,7 +1157,11 @@ export class FileRunStore implements RunStore {
       // ignoreBOM keeps a leading BOM in the text, as the previous lossy decoding did.
       return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     } catch (error) {
-      throw new Error(`Artifact ${reference.name} is not valid UTF-8`, { cause: error });
+      throw new ArtifactIntegrityError(
+        "ARTIFACT_INVALID_UTF8",
+        `Artifact ${reference.name} is not valid UTF-8`,
+        { cause: error },
+      );
     }
   }
 

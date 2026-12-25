@@ -1,7 +1,16 @@
 import type {
   AgentRuntime,
+  ApprovalArtifactLogicalName,
+  ApprovalGate,
+  ApprovalReceipt,
+  ApprovalReceiptGitHubContext,
+  CommitApprovalInput,
+  CommitApprovalResult,
+  CommitGitHubApprovalInput,
   DurableRuntimeFailureAttempt,
   DurableRuntimeFailureSummary,
+  GitHubApprovalReceipt,
+  LocalApprovalReceipt,
   PermissionMode,
   RoleId,
   RunFailureCode,
@@ -9,6 +18,7 @@ import type {
   RunTerminalCleanup,
   RuntimeFinishedResult,
   TerminalCleanupPreservationReason,
+  WorkflowEvent,
   WorkflowState,
 } from "./domain.ts";
 import { buildCommentClassifierPrompt, buildRolePrompt } from "./prompt-builder.ts";
@@ -23,6 +33,7 @@ import {
 import {
   assertChangeScope,
   assertExpectedBranch,
+  assertSafeRunId,
   assertWorkingTreeScope,
   createDeterministicCommit,
   invalidateStaleEvidence,
@@ -44,7 +55,12 @@ import {
 } from "./model-resolution.ts";
 import { renderQualityReport, runQualityChecks } from "./quality.ts";
 import { isHumanGate, isTerminal } from "./state-machine.ts";
-import { FileRunStore, type RunStore } from "./store.ts";
+import {
+  ArtifactIntegrityError,
+  FileRunStore,
+  RunVersionConflictError,
+  type RunStore,
+} from "./store.ts";
 import {
   assertRevalidationFence,
   captureRevalidationFence,
@@ -98,7 +114,10 @@ import {
   FAILURE_AGGREGATE_MAX_CODE_POINTS,
   sanitizeDiagnostic,
 } from "./redaction.ts";
+import { containsDurableAtomicWriteOutcomeUnknown } from "./durable-file.ts";
+import { validateApprovalReceipt } from "./run-record-validation.ts";
 import {
+  assertRunMutationLease,
   RunMutationSupersededError,
   withRunMutationFence,
   type RunMutationLease,
@@ -300,6 +319,549 @@ interface SpeculativeRoleBaseline {
 
 function gitCommandFailure(label: string, result: { stdout: string; stderr: string }): Error {
   return new Error(`${label}: ${(result.stderr || result.stdout).trim() || "git failed"}`);
+}
+
+export interface CommitApprovalOptions {
+  runTargetLease?: RunMutationLease;
+  /** Deterministic test seam after authoritative reload inside the run target fence. */
+  afterAuthoritativeReload?: (run: RunRecord) => Promise<void>;
+}
+
+const GIT_OBJECT_SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const ARTIFACT_SHA256_PATTERN = /^[0-9a-f]{64}$/;
+
+function approvalEventTypeForGate(gate: ApprovalGate): "APPROVE_BRAINSTORM" | "APPROVE_DESIGN" {
+  return gate === "brainstorm" ? "APPROVE_BRAINSTORM" : "APPROVE_DESIGN";
+}
+
+function requiredApprovalStateForGate(gate: ApprovalGate): WorkflowState {
+  return gate === "brainstorm"
+    ? "WAITING_FOR_BRAINSTORM_APPROVAL"
+    : "WAITING_FOR_DESIGN_APPROVAL";
+}
+
+function approvalArtifactLogicalName(gate: ApprovalGate): ApprovalArtifactLogicalName {
+  return gate === "brainstorm" ? "02-brainstorm.md" : "03-specification-and-design.md";
+}
+
+function findCurrentArtifactReference(run: RunRecord, logicalName: string) {
+  return (
+    run.artifacts.find((artifact) => artifact.name === logicalName) ??
+    run.artifacts.find(
+      (artifact) => artifact.logicalName === logicalName && artifact.name === logicalName,
+    )
+  );
+}
+
+async function verifyManagedWorktreeRegistration(
+  run: RunRecord,
+  label: string,
+): Promise<{
+  worktreePath: string;
+  branch: string;
+  headSha: string;
+  baseSha: string;
+}> {
+  if (!run.workspace || !GIT_OBJECT_SHA_PATTERN.test(run.workspace.headSha)) {
+    throw new Error(`${label} requires a known exact workspace HEAD.`);
+  }
+  if (!run.config.policy.useIsolatedWorktree || !run.workspace.worktreePath) {
+    throw new Error(`${label} requires an isolated MASWE-managed worktree.`);
+  }
+
+  const canonicalWorktreePath = path.resolve(run.workspace.worktreePath);
+  const plannedPath = run.workspaceBootstrap?.plannedWorktreePath;
+  if (plannedPath !== undefined && path.resolve(plannedPath) !== canonicalWorktreePath) {
+    throw new Error(`${label} requires workspace path to match durable plannedWorktreePath.`);
+  }
+  if (run.workspace.worktreePath !== canonicalWorktreePath) {
+    throw new Error(`${label} requires the canonical MASWE-managed worktree path.`);
+  }
+  const canonicalBranch = `maswe/${run.id}`;
+  if (run.workspace.branch !== canonicalBranch) {
+    throw new Error(`${label} requires the canonical MASWE-managed branch ${canonicalBranch}.`);
+  }
+
+  const registrations = await listGitWorktreeRegistrations(run.repositoryPath);
+  const pathRegistration = registrations.find(
+    (registration) => registration.worktreePath === canonicalWorktreePath,
+  );
+  if (!pathRegistration) {
+    throw new Error(`${label} requires a registered canonical MASWE-managed worktree.`);
+  }
+  if (pathRegistration.prunable) {
+    throw new Error(`${label} rejected the prunable canonical worktree registration.`);
+  }
+  const branchRegistration = registrations.find(
+    (registration) => registration.branch === canonicalBranch,
+  );
+  if (
+    pathRegistration.branch !== canonicalBranch ||
+    branchRegistration?.worktreePath !== canonicalWorktreePath
+  ) {
+    throw new Error(
+      `${label} requires the registered path and branch to identify the same worktree.`,
+    );
+  }
+  const expectedHeadSha = run.workspace.headSha;
+  if (pathRegistration.headSha !== expectedHeadSha) {
+    throw new Error(
+      `${label} rejected: registered HEAD ${pathRegistration.headSha} does not match recorded workspace HEAD ${expectedHeadSha}.`,
+    );
+  }
+  return {
+    worktreePath: canonicalWorktreePath,
+    branch: canonicalBranch,
+    headSha: expectedHeadSha,
+    baseSha: run.workspace.baseSha,
+  };
+}
+
+function validateCommitApprovalInput(input: CommitApprovalInput): void {
+  assertSafeRunId(input.runId);
+  if (input.gate !== "brainstorm" && input.gate !== "design") {
+    throw new Error(`Invalid approval gate: ${String(input.gate)}`);
+  }
+  if (!Number.isSafeInteger(input.expectedRunVersion) || input.expectedRunVersion < 1) {
+    throw new Error("expectedRunVersion must be a positive safe integer");
+  }
+  if (
+    typeof input.expectedArtifactSha256 !== "string" ||
+    !ARTIFACT_SHA256_PATTERN.test(input.expectedArtifactSha256)
+  ) {
+    throw new Error("expectedArtifactSha256 must be a 64-character lowercase hex SHA-256");
+  }
+  if (
+    input.expectedArtifactAttempt !== undefined &&
+    (!Number.isSafeInteger(input.expectedArtifactAttempt) || input.expectedArtifactAttempt < 1)
+  ) {
+    throw new Error("expectedArtifactAttempt must be a positive safe integer");
+  }
+  if (input.source === "github-pr-comment") {
+    if (input.actor.repositoryId !== input.githubContext.repositoryId) {
+      throw new Error("Approval actor repositoryId must match githubContext repositoryId");
+    }
+  } else if (input.source !== "local-cli") {
+    throw new Error(`Unsupported approval source: ${String((input as { source?: unknown }).source)}`);
+  }
+}
+
+function findMatchingGitHubApprovalEvent(
+  run: RunRecord,
+  input: CommitGitHubApprovalInput,
+): { event: WorkflowEvent; receipt: GitHubApprovalReceipt } | undefined {
+  for (const event of run.events) {
+    if (event.type !== "APPROVE_BRAINSTORM" && event.type !== "APPROVE_DESIGN") continue;
+    const rawReceipt = event.details?.approvalReceipt;
+    if (rawReceipt === undefined) continue;
+    const validated = validateApprovalReceipt(rawReceipt, event.type);
+    if (validated.source !== "github-pr-comment") continue;
+    if (validated.actor.semanticKey !== input.actor.semanticKey) continue;
+    if (validated.actor.requestIdentityDigest !== input.actor.requestIdentityDigest) {
+      throw new Error(
+        `Conflicting persisted approval receipt for run ${run.id} semantic key ${input.actor.semanticKey}`,
+      );
+    }
+    if (
+      validated.gate !== input.gate ||
+      validated.requestedRunVersion !== input.expectedRunVersion ||
+      validated.artifact.sha256 !== input.expectedArtifactSha256 ||
+      validated.actor.repositoryId !== input.actor.repositoryId ||
+      validated.actor.commentId !== input.actor.commentId ||
+      validated.actor.userId !== input.actor.userId
+    ) {
+      throw new Error(
+        `Contradictory persisted approval receipt for run ${run.id} semantic key ${input.actor.semanticKey}`,
+      );
+    }
+    return { event, receipt: validated };
+  }
+  return undefined;
+}
+
+function findCommittedApprovalEvent(
+  run: RunRecord,
+  eventType: "APPROVE_BRAINSTORM" | "APPROVE_DESIGN",
+  expectedReceipt: ApprovalReceipt,
+  priorEventIds: ReadonlySet<string>,
+): { event: WorkflowEvent; receipt: ApprovalReceipt } | undefined {
+  for (const event of run.events) {
+    if (priorEventIds.has(event.id) || event.type !== eventType) continue;
+    const rawReceipt = event.details?.approvalReceipt;
+    if (rawReceipt === undefined) continue;
+    const validated = validateApprovalReceipt(rawReceipt, event.type);
+    if (isDeepStrictEqual(validated, expectedReceipt)) {
+      return { event, receipt: validated };
+    }
+  }
+  return undefined;
+}
+
+function isDefinitiveArtifactIntegrityError(error: unknown): boolean {
+  return error instanceof ArtifactIntegrityError;
+}
+
+function isRunVersionConflictError(error: unknown): boolean {
+  return error instanceof RunVersionConflictError;
+}
+
+function githubContextMatchesAssociation(
+  run: RunRecord,
+  expected: ApprovalReceiptGitHubContext,
+): boolean {
+  const gh = run.github;
+  if (!gh || gh.suspended === true) return false;
+  return (
+    gh.installationId === expected.installationId &&
+    gh.repositoryId === expected.repositoryId &&
+    gh.repository === expected.repository &&
+    gh.pullRequestNumber === expected.pullRequestNumber &&
+    gh.baseSha === expected.baseSha &&
+    gh.headSha === expected.headSha &&
+    gh.branch === expected.branch
+  );
+}
+
+function buildApprovalReceipt(
+  input: CommitApprovalInput,
+  authoritative: RunRecord,
+  reference: { name: string; attempt: number; sha256: string },
+  logicalName: ApprovalArtifactLogicalName,
+  verifiedManagedWorkspace:
+    | { baseSha: string; headSha: string; branch: string; worktreePath: string }
+    | undefined,
+  eventType: "APPROVE_BRAINSTORM" | "APPROVE_DESIGN",
+): ApprovalReceipt {
+  if (input.source === "github-pr-comment") {
+    const remoteReceipt: GitHubApprovalReceipt = {
+      schemaVersion: 1,
+      gate: input.gate,
+      source: "github-pr-comment",
+      requestedRunVersion: input.expectedRunVersion,
+      artifact: {
+        logicalName,
+        name: reference.name,
+        attempt: reference.attempt,
+        sha256: reference.sha256,
+      },
+      actor: structuredClone(input.actor),
+      githubContext: structuredClone(input.githubContext),
+      workspaceContext: {
+        baseSha: verifiedManagedWorkspace!.baseSha,
+        headSha: verifiedManagedWorkspace!.headSha,
+        branch: verifiedManagedWorkspace!.branch,
+        useIsolatedWorktree: true,
+      },
+    };
+    return validateApprovalReceipt(remoteReceipt, eventType);
+  }
+
+  const derivedGitHub = input.githubContext
+    ? structuredClone(input.githubContext)
+    : authoritative.github
+      ? {
+          installationId: authoritative.github.installationId,
+          ...(authoritative.github.repositoryId !== undefined
+            ? { repositoryId: authoritative.github.repositoryId }
+            : {}),
+          repository: authoritative.github.repository,
+          pullRequestNumber: authoritative.github.pullRequestNumber,
+          baseSha: authoritative.github.baseSha,
+          headSha: authoritative.github.headSha,
+          branch: authoritative.github.branch,
+        }
+      : undefined;
+  const derivedWorkspace = authoritative.workspace
+    ? {
+        baseSha: authoritative.workspace.baseSha,
+        headSha: authoritative.workspace.headSha,
+        branch: authoritative.workspace.branch,
+        useIsolatedWorktree: authoritative.config.policy.useIsolatedWorktree,
+      }
+    : undefined;
+  const localReceipt: LocalApprovalReceipt = {
+    schemaVersion: 1,
+    gate: input.gate,
+    source: "local-cli",
+    requestedRunVersion: input.expectedRunVersion,
+    artifact: {
+      logicalName,
+      name: reference.name,
+      attempt: reference.attempt,
+      sha256: reference.sha256,
+    },
+    actor: { kind: "local-user" },
+    ...(derivedGitHub !== undefined ? { githubContext: derivedGitHub } : {}),
+    ...(derivedWorkspace !== undefined ? { workspaceContext: derivedWorkspace } : {}),
+  };
+  return validateApprovalReceipt(localReceipt, eventType);
+}
+
+/**
+ * Runtime-free core approval commit boundary shared by local CLI approval and
+ * authenticated remote GitHub B1 approval. Commits the approval Boolean, gate
+ * transition, and closed typed receipt in one CAS save, and unconditionally
+ * confirms full run-directory-chain crash durability under the run target fence
+ * before returning applied or already-applied. Never invokes any AgentRuntime.
+ */
+export async function commitRunApproval(
+  store: RunStore,
+  input: CommitApprovalInput,
+  options: CommitApprovalOptions = {},
+): Promise<CommitApprovalResult> {
+  validateCommitApprovalInput(input);
+  const initialLocation = await store.load(input.runId);
+
+  const runUnderTargetFence = async (): Promise<CommitApprovalResult> => {
+    const authoritative = await store.load(input.runId);
+    if (options.runTargetLease) {
+      await assertRunMutationLease(
+        options.runTargetLease,
+        authoritative.repositoryPath,
+        input.runId,
+        "target",
+      );
+    } else if (authoritative.repositoryPath !== initialLocation.repositoryPath) {
+      throw new Error(`Run ${input.runId} repository path changed before approval commit`);
+    }
+
+    await options.afterAuthoritativeReload?.(authoritative);
+
+    // Recovery-first check (Spec §§7-8): match an already-committed exact remote receipt
+    // before checking current state, version, association, or surviving worktree.
+    if (input.source === "github-pr-comment") {
+      const existing = findMatchingGitHubApprovalEvent(authoritative, input);
+      if (existing) {
+        await store.confirmRunDurability(input.runId);
+        return {
+          outcome: "already-applied",
+          run: authoritative,
+          receipt: existing.receipt,
+          eventId: existing.event.id,
+        };
+      }
+    }
+
+    if (authoritative.supersededBy !== undefined) {
+      return {
+        outcome: "rejected",
+        reason: "run-superseded",
+        runVersion: authoritative.version,
+        message: `Run ${authoritative.id} was superseded by ${authoritative.supersededBy}.`,
+      };
+    }
+
+    if (authoritative.version !== input.expectedRunVersion) {
+      return {
+        outcome: "rejected",
+        reason: "stale-run-version",
+        runVersion: authoritative.version,
+        message: `Run ${authoritative.id} version mismatch: requested ${input.expectedRunVersion}, current ${authoritative.version}.`,
+      };
+    }
+
+    const requiredState = requiredApprovalStateForGate(input.gate);
+    if (authoritative.state !== requiredState) {
+      return {
+        outcome: "rejected",
+        reason: "wrong-state",
+        runVersion: authoritative.version,
+        message: `Cannot approve ${input.gate} for run ${authoritative.id} in state ${authoritative.state}; expected ${requiredState}.`,
+      };
+    }
+
+    let verifiedManagedWorkspace:
+      | { baseSha: string; headSha: string; branch: string; worktreePath: string }
+      | undefined;
+
+    if (input.source === "github-pr-comment") {
+      if (!authoritative.config.policy.useIsolatedWorktree) {
+        return {
+          outcome: "rejected",
+          reason: "unsupported-workspace-mode",
+          runVersion: authoritative.version,
+          message: `Remote approval requires an isolated managed worktree for run ${authoritative.id}.`,
+        };
+      }
+      if (!githubContextMatchesAssociation(authoritative, input.githubContext)) {
+        return {
+          outcome: "rejected",
+          reason: "stale-context",
+          runVersion: authoritative.version,
+          message: `GitHub association context for run ${authoritative.id} no longer matches the approval request.`,
+        };
+      }
+      // Missing or damaged expected managed-worktree checkpoint/registration throws unresolved.
+      verifiedManagedWorkspace = await verifyManagedWorktreeRegistration(
+        authoritative,
+        "Approval",
+      );
+      if (!GIT_OBJECT_SHA_PATTERN.test(verifiedManagedWorkspace.baseSha)) {
+        throw new Error(`Approval requires a known exact workspace baseSha for run ${authoritative.id}.`);
+      }
+      // Verify live branch and HEAD in the managed worktree without imposing a blanket clean-tree check.
+      await assertExpectedBranch(
+        verifiedManagedWorkspace.worktreePath,
+        verifiedManagedWorkspace.branch,
+      );
+      const liveHeadSha = await gitRevParse(verifiedManagedWorkspace.worktreePath, "HEAD");
+      if (liveHeadSha !== verifiedManagedWorkspace.headSha) {
+        throw new Error(
+          `Approval rejected: live worktree HEAD ${liveHeadSha} does not match recorded workspace HEAD ${verifiedManagedWorkspace.headSha}.`,
+        );
+      }
+      if (
+        verifiedManagedWorkspace.headSha !== input.githubContext.headSha ||
+        verifiedManagedWorkspace.branch !== input.githubContext.branch
+      ) {
+        return {
+          outcome: "rejected",
+          reason: "stale-context",
+          runVersion: authoritative.version,
+          message: `Verified workspace HEAD/branch for run ${authoritative.id} no longer matches the GitHub PR context.`,
+        };
+      }
+    }
+
+    const logicalName = approvalArtifactLogicalName(input.gate);
+    const reference = findCurrentArtifactReference(authoritative, logicalName);
+    if (!reference) {
+      return {
+        outcome: "rejected",
+        reason: "artifact-missing",
+        runVersion: authoritative.version,
+        message: `Run ${authoritative.id} is missing required approval artifact ${logicalName}.`,
+      };
+    }
+    if (
+      input.expectedArtifactAttempt !== undefined &&
+      reference.attempt !== input.expectedArtifactAttempt
+    ) {
+      return {
+        outcome: "rejected",
+        reason: "stale-context",
+        runVersion: authoritative.version,
+        message: `Artifact ${logicalName} attempt mismatch for run ${authoritative.id}: requested ${input.expectedArtifactAttempt}, current ${reference.attempt}.`,
+      };
+    }
+    if (reference.sha256 !== input.expectedArtifactSha256) {
+      return {
+        outcome: "rejected",
+        reason: "artifact-digest-mismatch",
+        runVersion: authoritative.version,
+        message: `Artifact ${logicalName} digest mismatch for run ${authoritative.id}: requested ${input.expectedArtifactSha256}, current ${reference.sha256}.`,
+      };
+    }
+
+    try {
+      const verifiedContent = await store.readArtifact(authoritative, logicalName);
+      if (verifiedContent === undefined) {
+        throw new Error(`Artifact ${logicalName} could not be read for run ${authoritative.id}`);
+      }
+    } catch (error) {
+      if (isDefinitiveArtifactIntegrityError(error)) {
+        return {
+          outcome: "rejected",
+          reason: "artifact-digest-mismatch",
+          runVersion: authoritative.version,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+      throw error;
+    }
+
+    const eventType = approvalEventTypeForGate(input.gate);
+    const eventActor = input.source === "github-pr-comment" ? "github" : "user";
+    const receipt = buildApprovalReceipt(
+      input,
+      authoritative,
+      reference,
+      logicalName,
+      verifiedManagedWorkspace,
+      eventType,
+    );
+
+    const priorEventIds = new Set(authoritative.events.map((event) => event.id));
+    const candidate = structuredClone(authoritative);
+    if (input.gate === "brainstorm") candidate.approvals.brainstorm = true;
+    else candidate.approvals.design = true;
+
+    let committedOutcome:
+      | { outcome: "applied" | "already-applied"; run: RunRecord; receipt: ApprovalReceipt; eventId: string }
+      | undefined;
+
+    try {
+      const committed = await store.applyEvent(candidate, eventType, eventActor, {
+        approvalReceipt: receipt,
+      });
+      const matched = findCommittedApprovalEvent(committed, eventType, receipt, priorEventIds);
+      if (!matched) {
+        throw new Error(
+          `Committed ${eventType} event for run ${authoritative.id} is missing its canonical approval receipt`,
+        );
+      }
+      committedOutcome = {
+        outcome: "applied",
+        run: committed,
+        receipt: matched.receipt,
+        eventId: matched.event.id,
+      };
+    } catch (error) {
+      if (containsDurableAtomicWriteOutcomeUnknown(error)) {
+        const reloaded = await store.load(input.runId);
+        const matched =
+          input.source === "github-pr-comment"
+            ? findMatchingGitHubApprovalEvent(reloaded, input)
+            : findCommittedApprovalEvent(reloaded, eventType, receipt, priorEventIds);
+        if (!matched) throw error;
+        committedOutcome = {
+          outcome: "applied",
+          run: reloaded,
+          receipt: matched.receipt,
+          eventId: matched.event.id,
+        };
+      } else if (isRunVersionConflictError(error)) {
+        const reloaded = await store.load(input.runId);
+        if (input.source === "github-pr-comment") {
+          const existing = findMatchingGitHubApprovalEvent(reloaded, input);
+          if (existing) {
+            committedOutcome = {
+              outcome: "already-applied",
+              run: reloaded,
+              receipt: existing.receipt,
+              eventId: existing.event.id,
+            };
+          }
+        }
+        if (!committedOutcome) {
+          if (reloaded.version !== input.expectedRunVersion) {
+            return {
+              outcome: "rejected",
+              reason: "stale-run-version",
+              runVersion: reloaded.version,
+              message: `Run ${authoritative.id} version changed concurrently: requested ${input.expectedRunVersion}, current ${reloaded.version}.`,
+            };
+          }
+          throw error;
+        }
+      } else {
+        throw error;
+      }
+    }
+
+    // Unconditionally confirm the full directory chain (including .maswe/runs, .maswe, and
+    // repository entries) under the still-held run target fence before returning applied or
+    // already-applied, kept outside the applyEvent catch so sync failures always propagate.
+    await store.confirmRunDurability(input.runId);
+    return committedOutcome;
+  };
+
+  if (options.runTargetLease) {
+    return runUnderTargetFence();
+  }
+  return withRunMutationFence(initialLocation.repositoryPath, input.runId, "target", () =>
+    runUnderTargetFence(),
+  );
 }
 
 export class Orchestrator {
@@ -901,16 +1463,44 @@ export class Orchestrator {
     return this.runUntilBlocked(run.id);
   }
 
-  async approve(runId: string, gate: "brainstorm" | "design"): Promise<RunRecord> {
+  async commitApproval(
+    input: CommitApprovalInput,
+    options?: CommitApprovalOptions,
+  ): Promise<CommitApprovalResult> {
+    return commitRunApproval(this.store, input, options);
+  }
+
+  async approve(runId: string, gate: ApprovalGate): Promise<RunRecord> {
     const run = await this.store.load(runId);
-    if (gate === "brainstorm") {
-      run.approvals.brainstorm = true;
-      await this.store.applyEvent(run, "APPROVE_BRAINSTORM", "user");
-    } else {
-      run.approvals.design = true;
-      await this.store.applyEvent(run, "APPROVE_DESIGN", "user");
+    if (run.supersededBy !== undefined) {
+      throw new Error(`Run ${runId} was superseded by ${run.supersededBy}.`);
     }
-    return this.runUntilBlocked(run.id);
+    const requiredState = requiredApprovalStateForGate(gate);
+    if (run.state !== requiredState) {
+      throw new Error(
+        `Cannot approve ${gate} for run ${runId} in state ${run.state}; expected ${requiredState}.`,
+      );
+    }
+    const logicalName = approvalArtifactLogicalName(gate);
+    const reference = findCurrentArtifactReference(run, logicalName);
+    if (!reference) {
+      throw new Error(
+        `Cannot approve ${gate} for run ${runId}: required artifact ${logicalName} is missing.`,
+      );
+    }
+    const committed = await this.commitApproval({
+      runId: run.id,
+      gate,
+      source: "local-cli",
+      expectedRunVersion: run.version,
+      expectedArtifactSha256: reference.sha256,
+      expectedArtifactAttempt: reference.attempt,
+      actor: { kind: "local-user" },
+    });
+    if (committed.outcome === "rejected") {
+      throw new Error(committed.message);
+    }
+    return this.runUntilBlocked(committed.run.id);
   }
 
   async runUntilBlocked(runId: string): Promise<RunRecord> {
@@ -2581,54 +3171,8 @@ export class Orchestrator {
     if (run.revalidation) {
       throw new Error(`${label} requires revalidation to finish for the current HEAD.`);
     }
-    if (
-      !run.workspace ||
-      !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(run.workspace.headSha)
-    ) {
-      throw new Error(`${label} requires a known exact workspace HEAD.`);
-    }
-    if (!run.config.policy.useIsolatedWorktree || !run.workspace.worktreePath) {
-      throw new Error(`${label} requires an isolated MASWE-managed worktree.`);
-    }
-
-    const canonicalWorktreePath = path.resolve(run.workspace.worktreePath);
-    const plannedPath = run.workspaceBootstrap?.plannedWorktreePath;
-    if (plannedPath !== undefined && path.resolve(plannedPath) !== canonicalWorktreePath) {
-      throw new Error(`${label} requires workspace path to match durable plannedWorktreePath.`);
-    }
-    if (run.workspace.worktreePath !== canonicalWorktreePath) {
-      throw new Error(`${label} requires the canonical MASWE-managed worktree path.`);
-    }
-    const canonicalBranch = `maswe/${run.id}`;
-    if (run.workspace.branch !== canonicalBranch) {
-      throw new Error(`${label} requires the canonical MASWE-managed branch ${canonicalBranch}.`);
-    }
-
-    const registrations = await listGitWorktreeRegistrations(run.repositoryPath);
-    const pathRegistration = registrations.find(
-      (registration) => registration.worktreePath === canonicalWorktreePath,
-    );
-    if (!pathRegistration) {
-      throw new Error(`${label} requires a registered canonical MASWE-managed worktree.`);
-    }
-    if (pathRegistration.prunable) {
-      throw new Error(`${label} rejected the prunable canonical worktree registration.`);
-    }
-    const branchRegistration = registrations.find(
-      (registration) => registration.branch === canonicalBranch,
-    );
-    if (
-      pathRegistration.branch !== canonicalBranch ||
-      branchRegistration?.worktreePath !== canonicalWorktreePath
-    ) {
-      throw new Error(`${label} requires the registered path and branch to identify the same worktree.`);
-    }
-    const expectedHeadSha = run.workspace.headSha;
-    if (pathRegistration.headSha !== expectedHeadSha) {
-      throw new Error(
-        `${label} rejected: registered HEAD ${pathRegistration.headSha} does not match recorded workspace HEAD ${expectedHeadSha}.`,
-      );
-    }
+    const verified = await verifyManagedWorktreeRegistration(run, label);
+    const expectedHeadSha = verified.headSha;
     await this.assertExactGitPublicationState(run, expectedHeadSha, label);
     const headSha = expectedHeadSha;
     if (run.github && run.github.headSha !== headSha) {
