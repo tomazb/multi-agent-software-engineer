@@ -272,6 +272,8 @@ function trackedStore(store: FileRunStore, save: (run: RunRecord) => Promise<voi
     list: store.list.bind(store),
     writeArtifact: store.writeArtifact.bind(store),
     readArtifact: store.readArtifact.bind(store),
+    probeRunPresence: store.probeRunPresence.bind(store),
+    confirmRunDurability: store.confirmRunDurability.bind(store),
     applyEvent: store.applyEvent.bind(store),
     save,
   };

@@ -7,7 +7,7 @@ Artifacts are the durable handoff protocol between roles. A later API or databas
 - Every artifact is UTF-8 Markdown in v0.1+.
 - The store records logical name, attempt number, repository-relative path, creation timestamp, and SHA-256 digest.
 - Retries write attempt-scoped immutable files (`*.attempt-<n>.md`) and keep a latest logical pointer by name.
-- Digests are recomputed and compared on every read; mismatches fail closed.
+- Digests are recomputed over the stored bytes and compared on every read; mismatches fail closed.
 - A stored reference names exactly one portable direct child of
   `.maswe/runs/<run-id>/artifacts/`. Its physical leaf is ASCII `[A-Za-z0-9._-]+`, neither `.` nor
   `..`, does not end in `.`, and has no Windows reserved device stem, including a stem before an
@@ -25,7 +25,9 @@ Artifacts are the durable handoff protocol between roles. A later API or databas
   the same 1 MiB bound, so an artifact accepted by the writer cannot later be rejected solely for
   exceeding it. Reads still require every namespace ancestor to be an ordinary directory, require
   an ordinary final file opened with no-follow support, recheck the namespace after the bounded
-  read, then recompute and compare the recorded SHA-256 digest. This independent read-side check
+  read, then recompute the SHA-256 digest over the raw stored bytes and compare it with the recorded
+  one. Only then are the bytes decoded, as strict UTF-8 that keeps a leading byte order mark; invalid
+  UTF-8 fails closed instead of decoding to replacement characters. This independent read-side check
   protects against tampering, historical malformed data, filesystem replacement, and bypassed
   writers. Lack of no-follow support fails closed. The trusted-local-user boundary does not claim
   to prevent every concurrent same-user ancestor-replacement race between filesystem operations.

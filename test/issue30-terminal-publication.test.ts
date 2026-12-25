@@ -78,6 +78,14 @@ class TerminalPublicationCaptureStore implements RunStore {
   readArtifact(run: RunRecord, name: string) {
     return this.delegate.readArtifact(run, name);
   }
+
+  probeRunPresence(runId: string) {
+    return this.delegate.probeRunPresence(runId);
+  }
+
+  confirmRunDurability(runId: string) {
+    return this.delegate.confirmRunDurability(runId);
+  }
 }
 
 class EditingBuilderRuntime extends MockRuntime {

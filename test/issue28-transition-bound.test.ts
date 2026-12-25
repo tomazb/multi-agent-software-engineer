@@ -114,6 +114,14 @@ class FailureInjectionStore implements RunStore {
   readArtifact(run: RunRecord, name: string) {
     return this.delegate.readArtifact(run, name);
   }
+
+  probeRunPresence(runId: string) {
+    return this.delegate.probeRunPresence(runId);
+  }
+
+  confirmRunDurability(runId: string) {
+    return this.delegate.confirmRunDurability(runId);
+  }
 }
 
 test("an approval gate reached at the automatic transition limit wins", async (t) => {

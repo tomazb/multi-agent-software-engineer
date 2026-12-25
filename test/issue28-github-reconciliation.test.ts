@@ -188,6 +188,8 @@ function storeWrapper(
     applyEvent: overrides.applyEvent ?? store.applyEvent.bind(store),
     writeArtifact: store.writeArtifact.bind(store),
     readArtifact: store.readArtifact.bind(store),
+    probeRunPresence: store.probeRunPresence.bind(store),
+    confirmRunDurability: store.confirmRunDurability.bind(store),
   };
 }
 
@@ -821,6 +823,8 @@ for (const state of ["CI_RUNNING", "VERIFYING", "BUILDING", "RESOLVING"] as cons
       applyEvent: harness.store.applyEvent.bind(harness.store),
       writeArtifact: harness.store.writeArtifact.bind(harness.store),
       readArtifact: harness.store.readArtifact.bind(harness.store),
+      probeRunPresence: harness.store.probeRunPresence.bind(harness.store),
+      confirmRunDurability: harness.store.confirmRunDurability.bind(harness.store),
     };
     const runtime = new HeadRecordingRuntime();
     const localAdvance = new Orchestrator(
@@ -1025,6 +1029,8 @@ for (const state of ["PR_READY", "PR_REVIEW"] as const) {
       applyEvent: harness.store.applyEvent.bind(harness.store),
       writeArtifact: harness.store.writeArtifact.bind(harness.store),
       readArtifact: harness.store.readArtifact.bind(harness.store),
+      probeRunPresence: harness.store.probeRunPresence.bind(harness.store),
+      confirmRunDurability: harness.store.confirmRunDurability.bind(harness.store),
     };
 
     const recovered = await new Orchestrator(
@@ -1063,6 +1069,8 @@ test("return-gate preflight accepts a webhook-won target conflict without duplic
     applyEvent: harness.store.applyEvent.bind(harness.store),
     writeArtifact: harness.store.writeArtifact.bind(harness.store),
     readArtifact: harness.store.readArtifact.bind(harness.store),
+    probeRunPresence: harness.store.probeRunPresence.bind(harness.store),
+    confirmRunDurability: harness.store.confirmRunDurability.bind(harness.store),
   };
 
   const recovered = await new Orchestrator(
@@ -1134,6 +1142,8 @@ test("local preflight accepts a webhook-won C route without a duplicate generati
     applyEvent: harness.store.applyEvent.bind(harness.store),
     writeArtifact: harness.store.writeArtifact.bind(harness.store),
     readArtifact: harness.store.readArtifact.bind(harness.store),
+    probeRunPresence: harness.store.probeRunPresence.bind(harness.store),
+    confirmRunDurability: harness.store.confirmRunDurability.bind(harness.store),
   };
   const runtime = new HeadRecordingRuntime();
   const webhook = deliverAssociationRace(harness, "webhook-wins-local-preflight-race");
@@ -1190,6 +1200,8 @@ for (const winnerState of ["FAILED", "PR_REVIEW"] as const) {
       applyEvent: harness.store.applyEvent.bind(harness.store),
       writeArtifact: harness.store.writeArtifact.bind(harness.store),
       readArtifact: harness.store.readArtifact.bind(harness.store),
+      probeRunPresence: harness.store.probeRunPresence.bind(harness.store),
+      confirmRunDurability: harness.store.confirmRunDurability.bind(harness.store),
     };
     const webhook = deliverAssociationRace(
       harness,
@@ -1364,6 +1376,8 @@ test("webhook does not mutate a run discovered only after its fenced identity sn
       applyEvent: store.applyEvent.bind(store),
       writeArtifact: store.writeArtifact.bind(store),
       readArtifact: store.readArtifact.bind(store),
+      probeRunPresence: store.probeRunPresence.bind(store),
+      confirmRunDurability: store.confirmRunDurability.bind(store),
     }),
   });
   const before = await harness.store.load(harness.runId);

@@ -163,20 +163,30 @@ export async function removeDurableFile(
 /** The path named a different file by the end of a read, as when `writeDurableAtomic` replaces it. */
 class FileReplacedDuringReadError extends Error {}
 
-/**
- * Read one regular file without following its final path and without unbounded allocation. Readers
- * need not hold the writer's lock, so a concurrent atomic replacement restarts the read, with every
- * check repeated, a bounded number of times.
- */
+/** Read one regular file as text; invalid UTF-8 decodes to replacement characters. */
 export async function readBoundedOrdinaryFile(
   filePath: string,
   label: string,
   maxBytes = MAX_AUTHORITATIVE_FILE_BYTES,
   options: BoundedReadOptions = {},
 ): Promise<string> {
+  return (await readBoundedOrdinaryFileBytes(filePath, label, maxBytes, options)).toString("utf8");
+}
+
+/**
+ * Read one regular file without following its final path and without unbounded allocation. Readers
+ * need not hold the writer's lock, so a concurrent atomic replacement restarts the read, with every
+ * check repeated, a bounded number of times.
+ */
+export async function readBoundedOrdinaryFileBytes(
+  filePath: string,
+  label: string,
+  maxBytes = MAX_AUTHORITATIVE_FILE_BYTES,
+  options: BoundedReadOptions = {},
+): Promise<Buffer> {
   for (let attempt = 1; ; attempt += 1) {
     try {
-      return await readBoundedOrdinaryFileOnce(filePath, label, maxBytes, options);
+      return await readBoundedOrdinaryFileBytesOnce(filePath, label, maxBytes, options);
     } catch (error) {
       if (!(error instanceof FileReplacedDuringReadError) || attempt >= MAX_READ_ATTEMPTS) {
         throw error;
@@ -185,12 +195,12 @@ export async function readBoundedOrdinaryFile(
   }
 }
 
-async function readBoundedOrdinaryFileOnce(
+async function readBoundedOrdinaryFileBytesOnce(
   filePath: string,
   label: string,
   maxBytes: number,
   options: BoundedReadOptions,
-): Promise<string> {
+): Promise<Buffer> {
   const before = await lstat(filePath);
   if (before.isSymbolicLink() || !before.isFile()) {
     throw new Error(`${label} must be an ordinary local file`);
@@ -213,7 +223,7 @@ async function readBoundedOrdinaryFileOnce(
     }
     throw error;
   }
-  let result: string | undefined;
+  let result: Buffer | undefined;
   let primary: unknown;
   try {
     const stat = await handle.stat();
@@ -234,7 +244,7 @@ async function readBoundedOrdinaryFileOnce(
     if (total > maxBytes) {
       throw new Error(`${label} exceeds the bounded ${maxBytes}-byte limit`);
     }
-    result = bytes.subarray(0, total).toString("utf8");
+    result = bytes.subarray(0, total);
     const after = await lstat(filePath);
     if (after.isSymbolicLink() || !after.isFile() || !sameIdentity(stat, after)) {
       throw new FileReplacedDuringReadError(`${label} changed identity while reading`);
@@ -249,7 +259,7 @@ async function readBoundedOrdinaryFileOnce(
     cleanupErrors.push(error);
   }
   throwWithCleanup(primary, cleanupErrors, `${label} read and cleanup both failed`);
-  return result as string;
+  return result as Buffer;
 }
 
 /** Publish bytes only after syncing the temp file and the containing directory. */

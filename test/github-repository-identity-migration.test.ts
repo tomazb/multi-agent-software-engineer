@@ -1043,6 +1043,8 @@ test("revalidation is routed only after the run fence and association transactio
     list: migrationStore.list.bind(migrationStore),
     writeArtifact: migrationStore.writeArtifact.bind(migrationStore),
     readArtifact: migrationStore.readArtifact.bind(migrationStore),
+    probeRunPresence: migrationStore.probeRunPresence.bind(migrationStore),
+    confirmRunDurability: migrationStore.confirmRunDurability.bind(migrationStore),
     save: async (record: RunRecord) => {
       observed.push("run-save");
       return migrationStore.save(record);
